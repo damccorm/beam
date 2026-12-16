@@ -27,6 +27,7 @@ import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 
 /**
  * A coder for PubsubMessage treating the raw bytes being decoded as the message's payload, with the
@@ -39,9 +40,11 @@ public class PubsubMessageWithMessageIdCoder extends CustomCoder<PubsubMessage> 
   private static final Coder<byte[]> PAYLOAD_CODER = ByteArrayCoder.of();
   // A message's messageId cannot be null
   private static final Coder<String> MESSAGE_ID_CODER = StringUtf8Coder.of();
+  private static final PubsubMessageWithMessageIdCoder INSTANCE =
+      new PubsubMessageWithMessageIdCoder();
 
   public static PubsubMessageWithMessageIdCoder of() {
-    return new PubsubMessageWithMessageIdCoder();
+    return INSTANCE;
   }
 
   @Override
@@ -57,5 +60,19 @@ public class PubsubMessageWithMessageIdCoder extends CustomCoder<PubsubMessage> 
     byte[] payload = PAYLOAD_CODER.decode(inStream);
     String messageId = MESSAGE_ID_CODER.decode(inStream);
     return new PubsubMessage(payload, ImmutableMap.of(), messageId);
+  }
+
+  @Override
+  public boolean isRegisterByteSizeObserverCheap(PubsubMessage value) {
+    return true;
+  }
+
+  @Override
+  public void registerByteSizeObserver(PubsubMessage value, ElementByteSizeObserver observer)
+      throws Exception {
+    PAYLOAD_CODER.registerByteSizeObserver(value.getPayload(), observer);
+    MESSAGE_ID_CODER.registerByteSizeObserver(
+        checkArgumentNotNull(value.getMessageId(), "Cannot encode PubsubMessage without messageId"),
+        observer);
   }
 }

@@ -24,13 +24,15 @@ import java.io.OutputStream;
 import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CustomCoder;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 
 /** A coder for PubsubMessage treating the raw bytes being decoded as the message's payload. */
 public class PubsubMessagePayloadOnlyCoder extends CustomCoder<PubsubMessage> {
   private static final Coder<byte[]> PAYLOAD_CODER = ByteArrayCoder.of();
+  private static final PubsubMessagePayloadOnlyCoder INSTANCE = new PubsubMessagePayloadOnlyCoder();
 
   public static PubsubMessagePayloadOnlyCoder of() {
-    return new PubsubMessagePayloadOnlyCoder();
+    return INSTANCE;
   }
 
   @Override
@@ -52,5 +54,16 @@ public class PubsubMessagePayloadOnlyCoder extends CustomCoder<PubsubMessage> {
   @Override
   public PubsubMessage decode(InputStream inStream, Context context) throws IOException {
     return new PubsubMessage(PAYLOAD_CODER.decode(inStream, context), ImmutableMap.of());
+  }
+
+  @Override
+  public boolean isRegisterByteSizeObserverCheap(PubsubMessage value) {
+    return true;
+  }
+
+  @Override
+  public void registerByteSizeObserver(PubsubMessage value, ElementByteSizeObserver observer)
+      throws Exception {
+    PAYLOAD_CODER.registerByteSizeObserver(value.getPayload(), observer);
   }
 }

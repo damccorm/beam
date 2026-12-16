@@ -29,6 +29,7 @@ import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.MapCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -46,13 +47,15 @@ public class PubsubMessageWithAttributesAndMessageIdCoder extends CustomCoder<Pu
       NullableCoder.of(MapCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()));
   // A message's messageId cannot be null
   private static final Coder<String> MESSAGE_ID_CODER = StringUtf8Coder.of();
+  private static final PubsubMessageWithAttributesAndMessageIdCoder INSTANCE =
+      new PubsubMessageWithAttributesAndMessageIdCoder();
 
   public static Coder<PubsubMessage> of(TypeDescriptor<PubsubMessage> ignored) {
     return of();
   }
 
   public static PubsubMessageWithAttributesAndMessageIdCoder of() {
-    return new PubsubMessageWithAttributesAndMessageIdCoder();
+    return INSTANCE;
   }
 
   @Override
@@ -70,5 +73,21 @@ public class PubsubMessageWithAttributesAndMessageIdCoder extends CustomCoder<Pu
     @Nullable Map<String, String> attributes = ATTRIBUTES_CODER.decode(inStream);
     String messageId = MESSAGE_ID_CODER.decode(inStream);
     return new PubsubMessage(payload, attributes, messageId);
+  }
+
+  @Override
+  public boolean isRegisterByteSizeObserverCheap(PubsubMessage value) {
+    @Nullable Map<String, String> attrs = value.getAttributeMap();
+    return attrs == null || attrs.isEmpty();
+  }
+
+  @Override
+  public void registerByteSizeObserver(PubsubMessage value, ElementByteSizeObserver observer)
+      throws Exception {
+    PAYLOAD_CODER.registerByteSizeObserver(value.getPayload(), observer);
+    ATTRIBUTES_CODER.registerByteSizeObserver(value.getAttributeMap(), observer);
+    MESSAGE_ID_CODER.registerByteSizeObserver(
+        checkArgumentNotNull(value.getMessageId(), "Cannot encode PubsubMessage without messageId"),
+        observer);
   }
 }

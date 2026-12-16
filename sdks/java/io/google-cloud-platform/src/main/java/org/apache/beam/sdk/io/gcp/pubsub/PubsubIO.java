@@ -441,6 +441,7 @@ public class PubsubIO {
     private final PubsubTopic.Type type;
     private final String project;
     private final String topic;
+    private transient @Nullable String cachedPath;
 
     private PubsubTopic(PubsubTopic.Type type, String project, String topic) {
       this.type = type;
@@ -531,11 +532,15 @@ public class PubsubIO {
 
     /** Returns the string representation of this topic as a path used in the Cloud Pub/Sub API. */
     public String asPath() {
-      if (type == PubsubTopic.Type.NORMAL) {
-        return "projects/" + project + "/topics/" + topic;
-      } else {
-        return topic;
+      String p = cachedPath;
+      if (p == null) {
+        p =
+            (type == PubsubTopic.Type.NORMAL)
+                ? "projects/" + project + "/topics/" + topic
+                : topic;
+        cachedPath = p;
       }
+      return p;
     }
 
     public List<String> dataCatalogSegments() {
@@ -1929,7 +1934,7 @@ public class PubsubIO {
         // TODO(sjvanrossum): https://github.com/apache/beam/issues/31800
         // - Size validation makes no distinction between JSON and Protobuf encoding
         // - Accounting for HTTP to gRPC transcoding is non-trivial
-        PreparePubsubWriteDoFn.validatePubsubMessage(message, maxPublishBatchByteSize);
+        PreparePubsubWriteDoFn.checkPubsubMessageSize(message, maxPublishBatchByteSize);
         // NOTE: The record id is always null since it will be assigned by Pub/Sub.
         final OutgoingMessage msg =
             OutgoingMessage.of(message, timestamp.getMillis(), null, message.getTopic());

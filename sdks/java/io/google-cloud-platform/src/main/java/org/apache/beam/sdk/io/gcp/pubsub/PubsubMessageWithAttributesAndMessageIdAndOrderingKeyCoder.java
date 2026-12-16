@@ -31,6 +31,7 @@ import org.apache.beam.sdk.coders.MapCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.extensions.protobuf.ProtoCoder;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -54,13 +55,15 @@ public class PubsubMessageWithAttributesAndMessageIdAndOrderingKeyCoder
   // A message's ordering key can be null
   private static final Coder<@Nullable String> ORDERING_KEY_CODER =
       NullableCoder.of(StringUtf8Coder.of());
+  private static final PubsubMessageWithAttributesAndMessageIdAndOrderingKeyCoder INSTANCE =
+      new PubsubMessageWithAttributesAndMessageIdAndOrderingKeyCoder();
 
   public static Coder<PubsubMessage> of(TypeDescriptor<PubsubMessage> ignored) {
     return of();
   }
 
   public static PubsubMessageWithAttributesAndMessageIdAndOrderingKeyCoder of() {
-    return new PubsubMessageWithAttributesAndMessageIdAndOrderingKeyCoder();
+    return INSTANCE;
   }
 
   @Override
@@ -83,5 +86,23 @@ public class PubsubMessageWithAttributesAndMessageIdAndOrderingKeyCoder
     PUBLISH_TIME_CODER.decode(inStream);
     @Nullable String orderingKey = ORDERING_KEY_CODER.decode(inStream);
     return new PubsubMessage(payload, attributes, messageId, orderingKey);
+  }
+
+  @Override
+  public boolean isRegisterByteSizeObserverCheap(PubsubMessage value) {
+    @Nullable Map<String, String> attrs = value.getAttributeMap();
+    return attrs == null || attrs.isEmpty();
+  }
+
+  @Override
+  public void registerByteSizeObserver(PubsubMessage value, ElementByteSizeObserver observer)
+      throws Exception {
+    PAYLOAD_CODER.registerByteSizeObserver(value.getPayload(), observer);
+    ATTRIBUTES_CODER.registerByteSizeObserver(value.getAttributeMap(), observer);
+    MESSAGE_ID_CODER.registerByteSizeObserver(
+        checkArgumentNotNull(value.getMessageId(), "Cannot encode PubsubMessage without messageId"),
+        observer);
+    PUBLISH_TIME_CODER.registerByteSizeObserver(Timestamp.getDefaultInstance(), observer);
+    ORDERING_KEY_CODER.registerByteSizeObserver(value.getOrderingKey(), observer);
   }
 }

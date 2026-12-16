@@ -27,6 +27,7 @@ import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.MapCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -42,13 +43,15 @@ public class PubsubMessageWithAttributesCoder extends CustomCoder<PubsubMessage>
   // A message's attributes can be null.
   private static final Coder<@Nullable Map<String, String>> ATTRIBUTES_CODER =
       NullableCoder.of(MapCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()));
+  private static final PubsubMessageWithAttributesCoder INSTANCE =
+      new PubsubMessageWithAttributesCoder();
 
   public static Coder<PubsubMessage> of(TypeDescriptor<PubsubMessage> ignored) {
     return of();
   }
 
   public static PubsubMessageWithAttributesCoder of() {
-    return new PubsubMessageWithAttributesCoder();
+    return INSTANCE;
   }
 
   @Override
@@ -73,5 +76,18 @@ public class PubsubMessageWithAttributesCoder extends CustomCoder<PubsubMessage>
     byte[] payload = PAYLOAD_CODER.decode(inStream);
     @Nullable Map<String, String> attributes = ATTRIBUTES_CODER.decode(inStream, context);
     return new PubsubMessage(payload, attributes);
+  }
+
+  @Override
+  public boolean isRegisterByteSizeObserverCheap(PubsubMessage value) {
+    @Nullable Map<String, String> attrs = value.getAttributeMap();
+    return attrs == null || attrs.isEmpty();
+  }
+
+  @Override
+  public void registerByteSizeObserver(PubsubMessage value, ElementByteSizeObserver observer)
+      throws Exception {
+    PAYLOAD_CODER.registerByteSizeObserver(value.getPayload(), observer);
+    ATTRIBUTES_CODER.registerByteSizeObserver(value.getAttributeMap(), observer);
   }
 }

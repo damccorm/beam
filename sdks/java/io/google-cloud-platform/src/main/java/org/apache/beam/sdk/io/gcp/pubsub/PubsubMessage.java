@@ -17,8 +17,9 @@
  */
 package org.apache.beam.sdk.io.gcp.pubsub;
 
-import com.google.auto.value.AutoValue;
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.checkerframework.dataflow.qual.Pure;
 
@@ -27,43 +28,19 @@ import org.checkerframework.dataflow.qual.Pure;
  * attached attributes, a message id and an ordering key.
  */
 public class PubsubMessage {
-  @AutoValue
-  abstract static class Impl {
-    @Pure
-    abstract @Nullable String getTopic();
-
-    @Pure
-    @SuppressWarnings("mutable")
-    abstract byte[] getPayload();
-
-    @Pure
-    abstract @Nullable Map<String, String> getAttributeMap();
-
-    @Pure
-    abstract @Nullable String getMessageId();
-
-    @Pure
-    abstract @Nullable String getOrderingKey();
-
-    static Impl create(
-        @Nullable String topic,
-        byte[] payload,
-        @Nullable Map<String, String> attributes,
-        @Nullable String messageId,
-        @Nullable String orderingKey) {
-      return new AutoValue_PubsubMessage_Impl(topic, payload, attributes, messageId, orderingKey);
-    }
-  }
-
-  private Impl impl;
+  private final @Nullable String topic;
+  private final byte[] payload;
+  private final @Nullable Map<String, String> attributeMap;
+  private final @Nullable String messageId;
+  private final @Nullable String orderingKey;
 
   public PubsubMessage(byte[] payload, @Nullable Map<String, String> attributes) {
-    this(payload, attributes, null, null);
+    this(null, payload, attributes, null, null);
   }
 
   public PubsubMessage(
       byte[] payload, @Nullable Map<String, String> attributes, @Nullable String messageId) {
-    impl = Impl.create(null, payload, attributes, messageId, null);
+    this(null, payload, attributes, messageId, null);
   }
 
   public PubsubMessage(
@@ -71,84 +48,113 @@ public class PubsubMessage {
       @Nullable Map<String, String> attributes,
       @Nullable String messageId,
       @Nullable String orderingKey) {
-    impl = Impl.create(null, payload, attributes, messageId, orderingKey);
+    this(null, payload, attributes, messageId, orderingKey);
   }
 
-  private PubsubMessage(Impl impl) {
-    this.impl = impl;
+  private PubsubMessage(
+      @Nullable String topic,
+      byte[] payload,
+      @Nullable Map<String, String> attributes,
+      @Nullable String messageId,
+      @Nullable String orderingKey) {
+    if (payload == null) {
+      throw new NullPointerException("Null payload");
+    }
+    this.topic = topic;
+    this.payload = payload;
+    this.attributeMap = attributes;
+    this.messageId = messageId;
+    this.orderingKey = orderingKey;
   }
 
   public PubsubMessage withTopic(String topic) {
-    return new PubsubMessage(
-        Impl.create(
-            topic,
-            impl.getPayload(),
-            impl.getAttributeMap(),
-            impl.getMessageId(),
-            impl.getOrderingKey()));
+    return new PubsubMessage(topic, payload, attributeMap, messageId, orderingKey);
   }
 
   @Pure
   public @Nullable String getTopic() {
-    return impl.getTopic();
+    return topic;
   }
 
   /** Returns the main PubSub message. */
   @Pure
   public byte[] getPayload() {
-    return impl.getPayload();
+    return payload;
   }
 
   /** Returns the given attribute value. If not such attribute exists, returns null. */
   @Pure
   public @Nullable String getAttribute(String attribute) {
-    Map<String, String> attributeMap = impl.getAttributeMap();
     return attributeMap == null ? null : attributeMap.get(attribute);
   }
 
   /** Returns the full map of attributes. This is an unmodifiable map. */
   @Pure
   public @Nullable Map<String, String> getAttributeMap() {
-    return impl.getAttributeMap();
+    return attributeMap;
   }
 
   /** Returns the messageId of the message populated by Cloud Pub/Sub. */
   @Pure
   public @Nullable String getMessageId() {
-    return impl.getMessageId();
+    return messageId;
   }
 
   public PubsubMessage withOrderingKey(@Nullable String orderingKey) {
-    return new PubsubMessage(
-        Impl.create(
-            impl.getTopic(),
-            impl.getPayload(),
-            impl.getAttributeMap(),
-            impl.getMessageId(),
-            orderingKey));
+    return new PubsubMessage(topic, payload, attributeMap, messageId, orderingKey);
   }
 
   /** Returns the ordering key of the message. */
   @Pure
   public @Nullable String getOrderingKey() {
-    return impl.getOrderingKey();
+    return orderingKey;
   }
 
   @Override
   public String toString() {
-    return impl.toString();
+    return "Impl{"
+        + "topic="
+        + topic
+        + ", payload="
+        + Arrays.toString(payload)
+        + ", attributeMap="
+        + attributeMap
+        + ", messageId="
+        + messageId
+        + ", orderingKey="
+        + orderingKey
+        + "}";
   }
 
   @Override
   public boolean equals(@Nullable Object other) {
+    if (other == this) {
+      return true;
+    }
     if (!(other instanceof PubsubMessage)) {
       return false;
     }
-    return impl.equals(((PubsubMessage) other).impl);
+    PubsubMessage that = (PubsubMessage) other;
+    return Objects.equals(this.topic, that.topic)
+        && Arrays.equals(this.payload, that.payload)
+        && Objects.equals(this.attributeMap, that.attributeMap)
+        && Objects.equals(this.messageId, that.messageId)
+        && Objects.equals(this.orderingKey, that.orderingKey);
   }
 
   @Override
   public int hashCode() {
-    return impl.hashCode();
+    int h = 1;
+    h *= 1000003;
+    h ^= (topic == null) ? 0 : topic.hashCode();
+    h *= 1000003;
+    h ^= Arrays.hashCode(payload);
+    h *= 1000003;
+    h ^= (attributeMap == null) ? 0 : attributeMap.hashCode();
+    h *= 1000003;
+    h ^= (messageId == null) ? 0 : messageId.hashCode();
+    h *= 1000003;
+    h ^= (orderingKey == null) ? 0 : orderingKey.hashCode();
+    return h;
   }
 }

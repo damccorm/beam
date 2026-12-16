@@ -27,6 +27,7 @@ import org.apache.beam.sdk.coders.CustomCoder;
 import org.apache.beam.sdk.coders.MapCoder;
 import org.apache.beam.sdk.coders.NullableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
+import org.apache.beam.sdk.util.common.ElementByteSizeObserver;
 import org.apache.beam.sdk.values.TypeDescriptor;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -45,13 +46,14 @@ public class PubsubMessageWithTopicCoder extends CustomCoder<PubsubMessage> {
       NullableCoder.of(StringUtf8Coder.of());
 
   private static final Coder<@Nullable String> TOPIC_CODER = NullableCoder.of(StringUtf8Coder.of());
+  private static final PubsubMessageWithTopicCoder INSTANCE = new PubsubMessageWithTopicCoder();
 
   public static Coder<PubsubMessage> of(TypeDescriptor<PubsubMessage> ignored) {
     return of();
   }
 
   public static PubsubMessageWithTopicCoder of() {
-    return new PubsubMessageWithTopicCoder();
+    return INSTANCE;
   }
 
   @Override
@@ -73,5 +75,20 @@ public class PubsubMessageWithTopicCoder extends CustomCoder<PubsubMessage> {
       pubsubMessage = pubsubMessage.withTopic(topic);
     }
     return pubsubMessage;
+  }
+
+  @Override
+  public boolean isRegisterByteSizeObserverCheap(PubsubMessage value) {
+    @Nullable Map<String, String> attrs = value.getAttributeMap();
+    return attrs == null || attrs.isEmpty();
+  }
+
+  @Override
+  public void registerByteSizeObserver(PubsubMessage value, ElementByteSizeObserver observer)
+      throws Exception {
+    PAYLOAD_CODER.registerByteSizeObserver(value.getPayload(), observer);
+    ATTRIBUTES_CODER.registerByteSizeObserver(value.getAttributeMap(), observer);
+    MESSAGE_ID_CODER.registerByteSizeObserver(value.getMessageId(), observer);
+    TOPIC_CODER.registerByteSizeObserver(value.getTopic(), observer);
   }
 }

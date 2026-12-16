@@ -173,4 +173,42 @@ public class PreparePubsubWriteDoFnTest implements Serializable {
     PubsubMessage message = new PubsubMessage(data, ImmutableMap.of("key", "value"));
     PreparePubsubWriteDoFn.validatePubsubMessage(message, PUBSUB_MESSAGE_MAX_TOTAL_SIZE);
   }
+
+  @Test
+  public void testCheckPubsubMessageSizeFastPathAndFallbacks() throws SizeLimitExceededException {
+    // Fast path: 85 3-byte BMP chars = 255 UTF-8 bytes <= 256 limit.
+    String key85Bmp = "\u4e2d".repeat(85);
+    PreparePubsubWriteDoFn.checkPubsubMessageSize(
+        new PubsubMessage(new byte[10], ImmutableMap.of(key85Bmp, "ok")),
+        PUBSUB_MESSAGE_MAX_TOTAL_SIZE);
+
+    // Fallback path: 86 3-byte BMP chars = 258 UTF-8 bytes > 256 limit -> throws.
+    String key86Bmp = "\u4e2d".repeat(86);
+    assertThrows(
+        SizeLimitExceededException.class,
+        () ->
+            PreparePubsubWriteDoFn.checkPubsubMessageSize(
+                new PubsubMessage(new byte[10], ImmutableMap.of(key86Bmp, "ok")),
+                PUBSUB_MESSAGE_MAX_TOTAL_SIZE));
+
+    // Fallback path: 200 ASCII chars > SAFE_KEY_MAX_CHARS (85), exact size 200 <= 256 -> passes.
+    String key200Ascii = "a".repeat(200);
+    PreparePubsubWriteDoFn.checkPubsubMessageSize(
+        new PubsubMessage(new byte[10], ImmutableMap.of(key200Ascii, "ok")),
+        PUBSUB_MESSAGE_MAX_TOTAL_SIZE);
+
+    // Upper-bound exceeds maxPublishBatchSize, exact ASCII size fits -> passes.
+    PubsubMessage tight = new PubsubMessage(new byte[10], ImmutableMap.of("abcd", "efgh"));
+    // exact = 10 + 6 + 4 + 4 = 24; upperBound = 10 + 6 + 24 = 40.
+    PreparePubsubWriteDoFn.checkPubsubMessageSize(tight, 24);
+    assertThrows(
+        SizeLimitExceededException.class,
+        () -> PreparePubsubWriteDoFn.checkPubsubMessageSize(tight, 23));
+
+    // SmallAttrMap direct-indexed path.
+    PubsubMessages.SmallAttrMap sm =
+        new PubsubMessages.SmallAttrMap(3, "k0", "v0", "k1", "v1", "k2", "v2", null, null);
+    PreparePubsubWriteDoFn.checkPubsubMessageSize(
+        new PubsubMessage(new byte[10], sm), PUBSUB_MESSAGE_MAX_TOTAL_SIZE);
+  }
 }

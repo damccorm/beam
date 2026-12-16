@@ -18,7 +18,6 @@
 package org.apache.beam.sdk.io.gcp.pubsub;
 
 import com.google.common.base.Strings;
-import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import javax.naming.SizeLimitExceededException;
 import org.apache.beam.sdk.coders.Coder;
@@ -60,6 +59,103 @@ public class PreparePubsubWriteDoFn<InputT> extends DoFn<InputT, PubsubMessage> 
 
   private final TupleTag<PubsubMessage> outputTag;
 
+  /** Computes exact UTF-8 byte length matching {@code s.getBytes(UTF_8).length} without allocating. */
+  private static int utf8EncodedLength(String s) {
+    int len = s.length();
+    int i = 0;
+    while (i < len && s.charAt(i) < 0x80) {
+      i++;
+    }
+    int utf8Len = len;
+    for (; i < len; i++) {
+      char c = s.charAt(i);
+      if (c < 0x80) {
+        continue;
+      } else if (c < 0x800) {
+        utf8Len += 1;
+      } else if (Character.isHighSurrogate(c)
+          && i + 1 < len
+          && Character.isLowSurrogate(s.charAt(i + 1))) {
+        utf8Len += 2; // 2 UTF-16 chars -> 4 UTF-8 bytes (+2 net)
+        i++;
+      } else {
+        // BMP >= 0x800 or unpaired surrogate (replaced with U+FFFD = 3 bytes, +2 net)
+        utf8Len += 2;
+      }
+    }
+    return utf8Len;
+  }
+
+  // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs encode 2 code units
+  // to 4 bytes, i.e. 2 bytes/char), so strings within these char-length bounds cannot exceed the
+  // corresponding UTF-8 byte limits and skip per-character scanning in checkPubsubMessageSize.
+  private static final int SAFE_KEY_MAX_CHARS = PUBSUB_MESSAGE_ATTRIBUTE_MAX_KEY_BYTES / 3;
+  private static final int SAFE_VALUE_MAX_CHARS = PUBSUB_MESSAGE_ATTRIBUTE_MAX_VALUE_BYTES / 3;
+  private static final int SAFE_ORDERING_KEY_MAX_CHARS = ORDERING_KEY_MAX_BYTE_SIZE / 3;
+
+  /**
+   * Validates Pub/Sub message size limits using an O(1) per-string worst-case UTF-8 upper bound
+   * ({@code 3 * length()}) when the caller does not need the exact encoded size, falling back to
+   * {@link #validatePubsubMessage} whenever any individual field or the total upper bound could
+   * exceed its limit.
+   */
+  static void checkPubsubMessageSize(PubsubMessage message, int maxPublishBatchSize)
+      throws SizeLimitExceededException {
+    int payloadSize = message.getPayload().length;
+    if (payloadSize > PUBSUB_MESSAGE_DATA_MAX_BYTES) {
+      validatePubsubMessage(message, maxPublishBatchSize);
+      return;
+    }
+    long upperBound = payloadSize;
+    @Nullable String orderingKey = message.getOrderingKey();
+    if (orderingKey != null) {
+      int len = orderingKey.length();
+      if (len > SAFE_ORDERING_KEY_MAX_CHARS) {
+        validatePubsubMessage(message, maxPublishBatchSize);
+        return;
+      }
+      upperBound += len * 3L;
+    }
+    final @Nullable Map<String, String> attributes = message.getAttributeMap();
+    if (payloadSize == 0 && (attributes == null || attributes.isEmpty())) {
+      throw new IllegalArgumentException(
+          "Pubsub message must contain a non-empty payload or at least one attribute.");
+    }
+    if (attributes != null) {
+      int attrCount = attributes.size();
+      if (attrCount > PUBSUB_MESSAGE_MAX_ATTRIBUTES) {
+        validatePubsubMessage(message, maxPublishBatchSize);
+        return;
+      }
+      upperBound += (long) attrCount * PUBSUB_MESSAGE_ATTRIBUTE_ENCODE_ADDITIONAL_BYTES;
+      if (attributes instanceof PubsubMessages.SmallAttrMap) {
+        PubsubMessages.SmallAttrMap sm = (PubsubMessages.SmallAttrMap) attributes;
+        for (int i = 0; i < attrCount; i++) {
+          int kLen = sm.keyAt(i).length();
+          int vLen = sm.valueAt(i).length();
+          if (kLen > SAFE_KEY_MAX_CHARS || vLen > SAFE_VALUE_MAX_CHARS) {
+            validatePubsubMessage(message, maxPublishBatchSize);
+            return;
+          }
+          upperBound += (kLen + vLen) * 3L;
+        }
+      } else {
+        for (Map.Entry<String, String> attribute : attributes.entrySet()) {
+          int kLen = attribute.getKey().length();
+          int vLen = attribute.getValue().length();
+          if (kLen > SAFE_KEY_MAX_CHARS || vLen > SAFE_VALUE_MAX_CHARS) {
+            validatePubsubMessage(message, maxPublishBatchSize);
+            return;
+          }
+          upperBound += (kLen + vLen) * 3L;
+        }
+      }
+    }
+    if (upperBound > maxPublishBatchSize) {
+      validatePubsubMessage(message, maxPublishBatchSize);
+    }
+  }
+
   static int validatePubsubMessage(PubsubMessage message, int maxPublishBatchSize)
       throws SizeLimitExceededException {
     int payloadSize = message.getPayload().length;
@@ -75,7 +171,7 @@ public class PreparePubsubWriteDoFn<InputT> extends DoFn<InputT, PubsubMessage> 
 
     @Nullable String orderingKey = message.getOrderingKey();
     if (orderingKey != null) {
-      int orderingKeySize = orderingKey.getBytes(StandardCharsets.UTF_8).length;
+      int orderingKeySize = utf8EncodedLength(orderingKey);
       if (orderingKeySize > ORDERING_KEY_MAX_BYTE_SIZE) {
         throw new SizeLimitExceededException(
             "Pubsub message ordering key of length "
@@ -108,7 +204,7 @@ public class PreparePubsubWriteDoFn<InputT> extends DoFn<InputT, PubsubMessage> 
 
       for (Map.Entry<String, String> attribute : attributes.entrySet()) {
         String key = attribute.getKey();
-        int keySize = key.getBytes(StandardCharsets.UTF_8).length;
+        int keySize = utf8EncodedLength(key);
         if (keySize > PUBSUB_MESSAGE_ATTRIBUTE_MAX_KEY_BYTES) {
           throw new SizeLimitExceededException(
               "Pubsub message attribute key '"
@@ -120,7 +216,7 @@ public class PreparePubsubWriteDoFn<InputT> extends DoFn<InputT, PubsubMessage> 
         totalSize += keySize;
 
         String value = attribute.getValue();
-        int valueSize = value.getBytes(StandardCharsets.UTF_8).length;
+        int valueSize = utf8EncodedLength(value);
         if (valueSize > PUBSUB_MESSAGE_ATTRIBUTE_MAX_VALUE_BYTES) {
           throw new SizeLimitExceededException(
               "Pubsub message attribute value for key '"
@@ -218,7 +314,7 @@ public class PreparePubsubWriteDoFn<InputT> extends DoFn<InputT, PubsubMessage> 
       message = message.withOrderingKey(null);
     }
     try {
-      validatePubsubMessage(message, maxPublishBatchSize);
+      checkPubsubMessageSize(message, maxPublishBatchSize);
     } catch (SizeLimitExceededException e) {
       badRecordRouter.route(
           o,

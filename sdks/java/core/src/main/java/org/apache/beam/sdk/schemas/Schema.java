@@ -1217,7 +1217,8 @@ public class Schema implements Serializable {
         return h;
       }
       int result = 1;
-      result = 31 * result + Objects.hashCode(getTypeName());
+      TypeName typeName = getTypeName();
+      result = 31 * result + (typeName != null ? typeName.name().hashCode() : 0);
       result = 31 * result + Boolean.hashCode(getNullable());
       result = 31 * result + Objects.hashCode(getCollectionElementType());
       result = 31 * result + Objects.hashCode(getMapKeyType());

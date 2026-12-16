@@ -195,6 +195,8 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
     final TableRowToStorageApiProto.SchemaInformation schemaInformation;
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
+    final StorageApiDirectProtoSerializer.CompiledTableRowSerializer directSerializer;
+    final StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer directCdcSerializer;
 
     TableRowConverter(
         DestinationT destination,
@@ -249,12 +251,20 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
               protoTableSchema, !autoSchemaUpdates, false);
+      boolean ignoreUnknown = ignoreUnknownValues || autoSchemaUpdates;
+      this.directSerializer =
+          StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
+              schemaInformation, descriptor, ignoreUnknown, autoSchemaUpdates);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 protoTableSchema, !autoSchemaUpdates, true);
+        this.directCdcSerializer =
+            StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
+                schemaInformation, cdcDescriptor, ignoreUnknown, autoSchemaUpdates);
       } else {
         cdcDescriptor = null;
+        this.directCdcSerializer = null;
       }
     }
 
@@ -317,10 +327,30 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
+      StorageApiDirectProtoSerializer.CompiledTableRowSerializer serializerToUse = directSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        serializerToUse = Preconditions.checkStateNotNull(directCdcSerializer);
+      }
+      // Fast path: direct CodedOutputStream serialization when autoSchemaUpdates is off,
+      // ErrorCollector is DONT_COLLECT, and the TableRow uses map representation (not cell list f).
+      if (!autoSchemaUpdates
+          && collectedExceptions == TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT
+          && tableRow.getF() == null) {
+        try {
+          byte[] payloadBytes =
+              serializerToUse.serialize(tableRow, changeType, changeSequenceNum);
+          return StorageApiWritePayload.of(
+              payloadBytes,
+              null,
+              formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
+              timestamp,
+              schemaHash);
+        } catch (UnsupportedOperationException fallback) {
+          // Nested list-style TableRow inside a struct: fall through to general DynamicMessage path.
+        }
       }
       // If autoSchemaUpdates==true, then we allow unknown values at this step and insert them into
       // the unknownFields variable. This allows us to handle schema updates in the write stage.

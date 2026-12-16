@@ -81,20 +81,28 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
   class BeamRowConverter implements MessageConverter<T> {
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
+    final StorageApiDirectProtoSerializer.CompiledBeamRowSerializer directSerializer;
+    final StorageApiDirectProtoSerializer.@Nullable CompiledBeamRowSerializer directCdcSerializer;
     final @Nullable CompiledBeamRowSerializer rowSerializer;
     final @Nullable CompiledBeamRowSerializer cdcRowSerializer;
 
     BeamRowConverter() throws Exception {
       this.descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(tableSchema, true, false);
+      this.directSerializer =
+          StorageApiDirectProtoSerializer.CompiledBeamRowSerializer.compile(schema, this.descriptor);
       this.rowSerializer = CompiledBeamRowSerializer.compile(schema, this.descriptor);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 Preconditions.checkStateNotNull(tableSchema), true, true);
+        this.directCdcSerializer =
+            StorageApiDirectProtoSerializer.CompiledBeamRowSerializer.compile(
+                schema, cdcDescriptor);
         this.cdcRowSerializer = CompiledBeamRowSerializer.compile(schema, cdcDescriptor);
       } else {
         cdcDescriptor = null;
+        this.directCdcSerializer = null;
         this.cdcRowSerializer = null;
       }
     }
@@ -131,16 +139,20 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
+      StorageApiDirectProtoSerializer.CompiledBeamRowSerializer directToUse = directSerializer;
       @Nullable CompiledBeamRowSerializer serializerToUse = rowSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
+        directToUse = Preconditions.checkStateNotNull(directCdcSerializer);
         serializerToUse = cdcRowSerializer;
       }
       Row row = toRow.apply(element);
       byte[] payloadBytes;
-      if (serializerToUse != null && row.getSchema().equals(schema)) {
+      if (directToUse.matchesSchema(row.getSchema())) {
+        payloadBytes = directToUse.serialize(row, changeType, changeSequenceNum);
+      } else if (serializerToUse != null && row.getSchema().equals(schema)) {
         payloadBytes = serializerToUse.serialize(row, changeType, changeSequenceNum);
       } else {
         Message msg =

@@ -1063,7 +1063,9 @@ class RowDictionariesToArrowTableTest(unittest.TestCase):
     outputs = []
     dofn.start_bundle()
     for row, w in elements:
-      outputs.extend(dofn.process(row, w=w, pane=None))
+      out = dofn.process(row, w=w)
+      if out:
+        outputs.extend(out)
     outputs.extend(dofn.finish_bundle())
     return outputs
 
@@ -1120,6 +1122,108 @@ class RowDictionariesToArrowTableTest(unittest.TestCase):
     self.assertEqual(1, len(outputs))
     self.assertIsInstance(outputs[0].windows[0], window.GlobalWindow)
     self.assertEqual([0, 1, 2], outputs[0].value.to_pydict()['id'])
+
+  def test_fast_timestamp_and_column_extract_parity(self):
+    try:
+      from apache_beam.io import _parquet_fast
+    except ImportError:
+      self.skipTest('Cython _parquet_fast extension not built')
+    import datetime
+    utc = datetime.timezone.utc
+    for unit, tz in (('us', None), ('ms', None), ('s', None), ('us', 'UTC')):
+      ts_vals = [
+          datetime.datetime(
+              1969, 12, 31, 23, 59, 59, 0 if unit == 's' else 123000,
+              tzinfo=utc if tz else None),
+          datetime.datetime(
+              2024, 2, 29, 12, 34, 56, 0 if unit == 's' else 456000,
+              tzinfo=utc if tz else None),
+          None,
+      ]
+      arr = pa.array(ts_vals, type=pa.timestamp(unit, tz=tz))
+      ca = pa.chunked_array([arr.slice(0, 1), arr.slice(1, 2)])
+      self.assertEqual(
+          _parquet_fast.timestamp_array_to_pylist(ca), ca.to_pylist())
+    schema = pa.schema([
+        pa.field('id', pa.int64()),
+        pa.field('ts', pa.timestamp('us')),
+    ])
+    rows = [
+        {'id': i, 'ts': datetime.datetime(2026, 12, 11, 12, 0, i % 60)}
+        for i in range(100)
+    ]
+    cols = _parquet_fast.extract_columns_from_dicts(rows, ['id', 'ts'])
+    rb_fast = pa.RecordBatch.from_arrays(
+        [pa.array(cols[0], type=pa.int64()), pa.array(cols[1], type=pa.timestamp('us'))],
+        schema=schema)
+    self.assertTrue(rb_fast.equals(pa.RecordBatch.from_pylist(rows, schema=schema)))
+
+  def test_fast_arrow_batch_codec_roundtrip_and_edge_cases(self):
+    try:
+      from apache_beam.io import _parquet_fast
+    except ImportError:
+      self.skipTest('Cython _parquet_fast extension not built')
+    import datetime
+    import decimal
+    utc = datetime.timezone.utc
+    schema = pa.schema([
+        pa.field('id', pa.string()),
+        pa.field('i64', pa.int64()),
+        pa.field('i32', pa.int32()),
+        pa.field('f64', pa.float64()),
+        pa.field('f32', pa.float32()),
+        pa.field('flag', pa.bool_()),
+        pa.field('raw', pa.binary()),
+        pa.field('ts_naive', pa.timestamp('us')),
+        pa.field('ts_utc', pa.timestamp('us', tz='UTC')),
+        pa.field('dt', pa.date32()),
+        pa.field('dec', pa.decimal128(10, 2)),
+        pa.field('tags', pa.list_(pa.field('element', pa.string(), nullable=False))),
+        pa.field('dense', pa.list_(pa.float32())),
+        pa.field('meta', pa.struct([
+            pa.field('src', pa.string()),
+            pa.field('score', pa.int64()),
+        ])),
+    ])
+    rows = []
+    for i in range(40):
+      rows.append({
+          'id': None if i % 7 == 0 else ('' if i == 1 else f'row-{i}'),
+          'i64': None if i % 5 == 0 else (-i * 1000000000),
+          'i32': None if i % 6 == 0 else (i - 20),
+          'f64': None if i % 8 == 0 else (i * 0.25),
+          'f32': None if i % 9 == 0 else float(i),
+          'flag': None if i % 4 == 0 else ((i & 1) == 0),
+          'raw': None if i % 11 == 0 else (b'' if i == 2 else b'\x00\xff' * (i % 5)),
+          'ts_naive': None if i % 10 == 0 else datetime.datetime(
+              1969 if i == 3 else 2026, 12, 11, 8, i % 60, 1, 123456),
+          'ts_utc': None if i % 12 == 0 else datetime.datetime(
+              2026, 12, 11, 8, i % 60, 2, 654321, tzinfo=utc),
+          'dt': None if i % 13 == 0 else datetime.date(2026, 1, (i % 28) + 1),
+          'dec': None if i % 14 == 0 else decimal.Decimal(f'{i}.25'),
+          'tags': None if i % 15 == 0 else ([] if i == 4 else [f't{j}' for j in range(i % 4)]),
+          'dense': None if i % 16 == 0 else [float(j) * 0.5 for j in range(4)],
+          'meta': None if i % 9 == 0 else {'src': None if i % 3 == 0 else 'web', 'score': i},
+      })
+    rb_ref = pa.RecordBatch.from_pylist(rows, schema=schema)
+    rb_fast = _parquet_fast.dicts_to_arrow_record_batch(rows, schema)
+    self.assertTrue(rb_fast.equals(rb_ref))
+    self.assertEqual(list(_parquet_fast.iter_arrow_batch_dicts(rb_fast)), rb_ref.to_pylist())
+    # Sliced batch parity (non-zero Arrow offset on primitives, strings, lists, structs)
+    rb_slice = rb_fast.slice(5, 23)
+    self.assertEqual(list(_parquet_fast.iter_arrow_batch_dicts(rb_slice)), rb_slice.to_pylist())
+    # Non-dict fallback returns None
+    self.assertIsNone(_parquet_fast.dicts_to_arrow_record_batch(['not-a-dict'], schema))
+    # Duplicate column names fallback returns None
+    dup_rb = pa.RecordBatch.from_arrays(
+        [pa.array([1, 2]), pa.array([3, 4])], names=['a', 'a'])
+    self.assertIsNone(_parquet_fast.iter_arrow_batch_dicts(dup_rb))
+    # Non-nullable schema matches pa.RecordBatch.from_pylist behavior identically
+    nn_schema = pa.schema([pa.field('x', pa.int64(), nullable=False)])
+    nn_rows = [{'x': 1}, {'x': None}]
+    self.assertTrue(
+        _parquet_fast.dicts_to_arrow_record_batch(nn_rows, nn_schema).equals(
+            pa.RecordBatch.from_pylist(nn_rows, schema=nn_schema)))
 
 
 if __name__ == '__main__':

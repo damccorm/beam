@@ -26,6 +26,7 @@ https://github.com/apache/beam/blob/master/sdks/python/OWNERS
 
 # pytype: skip-file
 
+import threading
 import traceback
 from typing import BinaryIO  # pylint: disable=unused-import
 
@@ -35,6 +36,7 @@ from apache_beam.io.filesystem import CompressionTypes
 from apache_beam.io.filesystem import FileMetadata
 from apache_beam.io.filesystem import FileSystem
 from apache_beam.io.gcp import gcsio
+from apache_beam.options.pipeline_options import PipelineOptions
 
 __all__ = ['GCSFileSystem']
 
@@ -138,8 +140,36 @@ class GCSFileSystem(FileSystem):
     except Exception as e:  # pylint: disable=broad-except
       raise BeamIOError("List operation failed", {dir_or_prefix: e})
 
+  _GCSIO_CACHE_LOCK = threading.Lock()
+  _GCSIO_CACHE: dict = {}
+
+  @staticmethod
+  def _options_cache_key(pipeline_options):
+    if pipeline_options is None:
+      return None
+    if isinstance(pipeline_options, dict):
+      return tuple(sorted((k, repr(v)) for k, v in pipeline_options.items()))
+    if isinstance(pipeline_options, PipelineOptions):
+      return id(pipeline_options)
+    return id(pipeline_options)
+
   def _gcsIO(self):
-    return gcsio.GcsIO(pipeline_options=self._pipeline_options)
+    gcsio_ctor = gcsio.GcsIO
+    # Only cache when using the real GcsIO class (not test monkeypatches)
+    if not isinstance(gcsio_ctor, type) or gcsio_ctor.__name__ != 'GcsIO':
+      return gcsio_ctor(pipeline_options=self._pipeline_options)
+    key = (gcsio_ctor, self._options_cache_key(self._pipeline_options))
+    cached = self._GCSIO_CACHE.get(key)
+    if cached is not None:
+      return cached
+    with self._GCSIO_CACHE_LOCK:
+      cached = self._GCSIO_CACHE.get(key)
+      if cached is None:
+        if len(self._GCSIO_CACHE) >= 32:
+          self._GCSIO_CACHE.clear()
+        cached = gcsio_ctor(pipeline_options=self._pipeline_options)
+        self._GCSIO_CACHE[key] = cached
+      return cached
 
   def _path_open(
       self,

@@ -30,7 +30,12 @@ Parquet file.
 """
 # pytype: skip-file
 
+import functools
+import io
+import itertools
+import sys
 from functools import partial
+from typing import Any
 from typing import Iterator
 
 from packaging import version
@@ -67,6 +72,13 @@ else:
   base_pa_version = version.parse(pa.__version__).base_version
   ARROW_MAJOR_VERSION, _, _ = map(int, base_pa_version.split('.'))
 
+try:
+  from apache_beam.io import _parquet_fast
+except ImportError:
+  _parquet_fast = None
+
+_WHOLE_FILE_BUFFER_MAX_BYTES = 64 * 1024 * 1024
+
 __all__ = [
     'ReadFromParquet',
     'ReadAllFromParquet',
@@ -77,36 +89,229 @@ __all__ = [
 ]
 
 
+def _arrow_struct_sig(field_type, depth=0):
+  """Returns a hashable signature for struct flattening, or None if leaf/fallback."""
+  if depth > 8:
+    return False  # signal fallback
+  if pa.types.is_struct(field_type):
+    n = field_type.num_fields
+    if n == 0:
+      return False
+    names = []
+    children = []
+    for j in range(n):
+      sf = field_type.field(j)
+      sub = _arrow_struct_sig(sf.type, depth + 1)
+      if sub is False:
+        return False
+      names.append(sf.name)
+      children.append((sf.name, sub))
+    if len(set(names)) != n:
+      return False
+    return tuple(children)
+  return None
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_arrow_row_dict_maker(schema_sig):
+  """Compiles fast BUILD_CONST_KEY_MAP row dict constructors for an Arrow schema."""
+  leaf_paths_nn = []
+
+  def expr_nn(sig, path):
+    if sig is None:
+      idx = len(leaf_paths_nn)
+      leaf_paths_nn.append(path)
+      return f'a{idx}'
+    parts = [
+        f'{name!r}: {expr_nn(child_sig, path + (j,))}'
+        for j, (name, child_sig) in enumerate(sig)
+    ]
+    return '{' + ', '.join(parts) + '}'
+
+  top_nn = [
+      f'{name!r}: {expr_nn(sig, (i,))}'
+      for i, (name, sig) in enumerate(schema_sig)
+  ]
+
+  leaf_paths_nulls = []  # list of (path, is_validity)
+  struct_paths = []
+
+  def expr_nulls(sig, path):
+    if sig is None:
+      idx = len(leaf_paths_nulls)
+      leaf_paths_nulls.append((path, False))
+      return f'a{idx}'
+    struct_paths.append(path)
+    v_idx = len(leaf_paths_nulls)
+    leaf_paths_nulls.append((path, True))
+    parts = [
+        f'{name!r}: {expr_nulls(child_sig, path + (j,))}'
+        for j, (name, child_sig) in enumerate(sig)
+    ]
+    return '({' + ', '.join(parts) + f'}} if a{v_idx} else None)'
+
+  top_nulls = [
+      f'{name!r}: {expr_nulls(sig, (i,))}'
+      for i, (name, sig) in enumerate(schema_sig)
+  ]
+
+  if len(leaf_paths_nulls) > 200 or not leaf_paths_nn:
+    return None
+
+  ns: dict[str, Any] = {}
+  args_nn = ', '.join(f'a{i}' for i in range(len(leaf_paths_nn)))
+  exec(
+      f'def _make_nn({args_nn}): return {{{", ".join(top_nn)}}}',
+      ns,
+  )
+  args_nulls = ', '.join(f'a{i}' for i in range(len(leaf_paths_nulls)))
+  exec(
+      f'def _make_nulls({args_nulls}): return {{{", ".join(top_nulls)}}}',
+      ns,
+  )
+  return (
+      ns['_make_nn'],
+      tuple(leaf_paths_nn),
+      ns['_make_nulls'],
+      tuple(leaf_paths_nulls),
+      tuple(struct_paths),
+  )
+
+
+def _arrow_col_to_pylist(arr):
+  if _parquet_fast is not None and pa.types.is_timestamp(arr.type):
+    fast = _parquet_fast.timestamp_array_to_pylist(arr)
+    if fast is not None:
+      return fast
+  return arr.to_pylist()
+
+
+def _iter_arrow_table_as_dicts(table):
+  num_rows = table.num_rows
+  if num_rows == 0:
+    return
+  schema = table.schema
+  num_cols = len(schema)
+  if num_cols == 0:
+    yield from ({} for _ in range(num_rows))
+    return
+
+  if _parquet_fast is not None:
+    for batch in table.to_batches():
+      if batch.num_rows == 0:
+        continue
+      it = _parquet_fast.iter_arrow_batch_dicts(batch)
+      if it is not None:
+        yield from it
+      else:
+        yield from batch.to_pylist()
+    return
+
+  names = schema.names
+  if len(set(names)) != num_cols:
+    yield from table.to_pylist()
+    return
+
+  sig_items = []
+  for i in range(num_cols):
+    sub = _arrow_struct_sig(schema.field(i).type)
+    if sub is False:
+      yield from table.to_pylist()
+      return
+    sig_items.append((names[i], sub))
+
+  compiled = _compile_arrow_row_dict_maker(tuple(sig_items))
+  if compiled is None:
+    yield from table.to_pylist()
+    return
+
+  make_nn, leaf_paths_nn, make_nulls, leaf_paths_nulls, struct_paths = compiled
+  for batch in table.to_batches(max_chunksize=32768):
+    if batch.num_rows == 0:
+      continue
+    has_struct_nulls = False
+    for sp in struct_paths:
+      arr = batch.column(sp[0])
+      for j in sp[1:]:
+        arr = arr.field(j)
+      if arr.null_count > 0:
+        has_struct_nulls = True
+        break
+    if not has_struct_nulls:
+      cols = []
+      for path in leaf_paths_nn:
+        arr = batch.column(path[0])
+        for j in path[1:]:
+          arr = arr.field(j)
+        cols.append(_arrow_col_to_pylist(arr))
+      yield from map(make_nn, *cols)
+    else:
+      cols = []
+      for path, is_val in leaf_paths_nulls:
+        arr = batch.column(path[0])
+        for j in path[1:]:
+          arr = arr.field(j)
+        cols.append(
+            arr.is_valid().to_pylist() if is_val else _arrow_col_to_pylist(arr))
+      yield from map(make_nulls, *cols)
+
+
 class _ArrowTableToRowDictionaries(DoFn):
   """ A DoFn that consumes an Arrow table and yields a python dictionary for
   each row in the table."""
   def process(self, table, with_filename=False):
     if with_filename:
       file_name = table[0]
-      table = table[1]
-    num_rows = table.num_rows
-    data_items = table.to_pydict().items()
-    for n in range(num_rows):
-      row = {}
-      for column, values in data_items:
-        row[column] = values[n]
-      if with_filename:
-        yield (file_name, row)
-      else:
-        yield row
+      return zip(
+          itertools.repeat(file_name), _iter_arrow_table_as_dicts(table[1]))
+    if _parquet_fast is not None and table.num_rows > 0:
+      batches = table.to_batches()
+      if len(batches) == 1:
+        it = _parquet_fast.iter_arrow_batch_dicts(batches[0])
+        if it is not None:
+          return it
+    return _iter_arrow_table_as_dicts(table)
 
 
 class _RowDictionariesToArrowTable(DoFn):
   """ A DoFn that consumes python dictionarys and yields a pyarrow table."""
+  _DEFAULT_RECORD_BATCH_SIZE = 10000
+  _ADAPTIVE_BATCH_MAX_BYTES = 16 * 1024 * 1024
+
   def __init__(
       self,
       schema,
       row_group_buffer_size=64 * 1024 * 1024,
-      record_batch_size=1000):
+      record_batch_size=_DEFAULT_RECORD_BATCH_SIZE):
     self._schema = schema
     self._row_group_buffer_size = row_group_buffer_size
     self._buffer_size = record_batch_size
+    self._use_adaptive_cap = (
+        record_batch_size == self._DEFAULT_RECORD_BATCH_SIZE)
+    self._effective_batch_size = record_batch_size
+    self._required_fields = tuple(f.name for f in schema if not f.nullable)
+    field_names = [sys.intern(f.name) for f in schema]
+    if len(set(field_names)) == len(field_names):
+      self._field_names = field_names
+      self._field_types = [f.type for f in schema]
+    else:
+      self._field_names = None
+      self._field_types = None
     self._reset_window_state()
+
+  @staticmethod
+  def _estimate_row_bytes(row):
+    total = 64
+    for v in row.values():
+      if isinstance(v, (bytes, bytearray)):
+        total += len(v)
+      elif isinstance(v, str):
+        total += len(v)
+      elif isinstance(v, (list, tuple)):
+        total += 16 * len(v)
+      else:
+        total += 16
+    return total
 
   def _reset_window_state(self):
     # Buffers are keyed by window: a single bundle may contain elements from
@@ -116,37 +321,54 @@ class _RowDictionariesToArrowTable(DoFn):
     self._buffers = {}
     self._record_batches = {}
     self._record_batches_byte_size = {}
+    self._last_window = False
+    self._last_buffer = None
+    self._effective_batch_size = self._buffer_size
+    self._adaptive_sampled = not self._use_adaptive_cap
 
-  def _buffer_for_window(self, w):
-    if w not in self._buffers:
-      self._buffers[w] = [[] for _ in range(len(self._schema.names))]
+  def _buffer_for_window(self, w, row):
+    if not self._adaptive_sampled:
+      self._adaptive_sampled = True
+      est = self._estimate_row_bytes(row)
+      cap = max(
+          1,
+          min(
+              self._buffer_size,
+              min(self._ADAPTIVE_BATCH_MAX_BYTES,
+                  max(1, self._row_group_buffer_size // 4)) // max(est, 64)))
+      self._effective_batch_size = cap
+    buf = self._buffers.get(w)
+    if buf is None:
+      buf = []
+      self._buffers[w] = buf
       self._record_batches[w] = []
       self._record_batches_byte_size[w] = 0
-    return self._buffers[w]
+    self._last_window = w
+    self._last_buffer = buf
+    return buf
 
   def start_bundle(self):
     self._reset_window_state()
 
-  def process(self, row, w=DoFn.WindowParam, pane=DoFn.PaneInfoParam):
-    buffer = self._buffer_for_window(w)
-    if len(buffer[0]) >= self._buffer_size:
+  def process(self, row, w=DoFn.WindowParam):
+    if self._required_fields:
+      for req_name in self._required_fields:
+        if req_name not in row:
+          raise KeyError(req_name)
+    if w is self._last_window:
+      buf = self._last_buffer
+    else:
+      buf = self._buffer_for_window(w, row)
+    buf.append(row)
+    if len(buf) >= self._effective_batch_size:
       self._flush_buffer(w)
-
-    if self._record_batches_byte_size[w] >= self._row_group_buffer_size:
-      yield self._windowed_table(self._create_table(w), w)
-
-    # reorder the data in columnar format.
-    for i, n in enumerate(self._schema.names):
-      # Handle missing nullable fields by using None as default value
-      field = self._schema.field(i)
-      if field.nullable and n not in row:
-        buffer[i].append(None)
-      else:
-        buffer[i].append(row[n])
+      if self._record_batches_byte_size[w] >= self._row_group_buffer_size:
+        return (self._windowed_table(self._create_table(w), w), )
+    return None
 
   def finish_bundle(self):
     for w in list(self._buffers):
-      if len(self._buffers[w][0]) > 0:
+      if self._buffers[w]:
         self._flush_buffer(w)
       if self._record_batches_byte_size[w] > 0:
         yield self._windowed_table(self._create_table(w), w)
@@ -176,19 +398,134 @@ class _RowDictionariesToArrowTable(DoFn):
     return table
 
   def _flush_buffer(self, w):
-    arrays = [[] for _ in range(len(self._schema.names))]
     buffer = self._buffers[w]
-    for x, y in enumerate(buffer):
-      arrays[x] = pa.array(y, type=self._schema.types[x])
-      buffer[x] = []
-    rb = pa.RecordBatch.from_arrays(arrays, schema=self._schema)
+    rb = None
+    if (_parquet_fast is not None and
+        getattr(self, '_field_names', None) is not None and len(buffer) >= 16):
+      try:
+        rb = _parquet_fast.dicts_to_arrow_record_batch(
+            buffer, self._schema, self._field_names)
+      except (TypeError, ValueError, pa.ArrowException):
+        rb = None
+    if rb is None:
+      rb = pa.RecordBatch.from_pylist(buffer, schema=self._schema)
+    buffer.clear()
     self._record_batches[w].append(rb)
-    size = 0
-    for x in arrays:
-      for b in x.buffers():
-        if b is not None:
-          size = size + b.size
-    self._record_batches_byte_size[w] = self._record_batches_byte_size[w] + size
+    self._record_batches_byte_size[w] += rb.nbytes
+
+
+class _GlobalWindowRowDictionariesToArrowTable(_RowDictionariesToArrowTable):
+  """Fast-path variant for bounded GlobalWindows inputs.
+
+  Omits ``DoFn.WindowParam`` so the runner selects ``SimpleInvoker`` instead of
+  ``PerWindowInvoker`` and avoids per-element window dict lookups.
+  """
+  def __init__(
+      self,
+      schema,
+      row_group_buffer_size=64 * 1024 * 1024,
+      record_batch_size=_RowDictionariesToArrowTable._DEFAULT_RECORD_BATCH_SIZE):
+    super().__init__(schema, row_group_buffer_size, record_batch_size)
+    self._single_req = (
+        self._required_fields[0] if len(self._required_fields) == 1 else None)
+    self._multi_req = (
+        self._required_fields if len(self._required_fields) > 1 else ())
+
+  def _reset_window_state(self):
+    self._gw_buf = []
+    self._gw_append = self._gw_buf.append
+    self._gw_builder = None
+    self._gw_builder_append = None
+    self._gw_builder_tried = False
+    self._gw_batches = []
+    self._gw_bytes = 0
+    self._effective_batch_size = self._buffer_size
+    self._adaptive_sampled = not self._use_adaptive_cap
+
+  def _flush_gw(self):
+    buf = self._gw_buf
+    rb = None
+    if (_parquet_fast is not None and self._field_names is not None and
+        len(buf) >= 16):
+      try:
+        rb = _parquet_fast.dicts_to_arrow_record_batch(
+            buf, self._schema, self._field_names)
+      except (TypeError, ValueError, pa.ArrowException):
+        rb = None
+    if rb is None:
+      rb = pa.RecordBatch.from_pylist(buf, schema=self._schema)
+    buf.clear()
+    self._gw_batches.append(rb)
+    self._gw_bytes += rb.nbytes
+
+  def _emit_gw_table(self):
+    table = pa.Table.from_batches(self._gw_batches, schema=self._schema)
+    self._gw_batches = []
+    self._gw_bytes = 0
+    return window.GlobalWindows.windowed_value_at_end_of_window(table)
+
+  def process(self, row):
+    req = self._single_req
+    if req is not None:
+      if req not in row:
+        raise KeyError(req)
+    elif self._multi_req:
+      for req_name in self._multi_req:
+        if req_name not in row:
+          raise KeyError(req_name)
+    if not self._adaptive_sampled:
+      self._adaptive_sampled = True
+      est = self._estimate_row_bytes(row)
+      self._effective_batch_size = max(
+          1,
+          min(
+              self._buffer_size,
+              min(self._ADAPTIVE_BATCH_MAX_BYTES,
+                  max(1, self._row_group_buffer_size // 4)) // max(est, 64)))
+    builder_append = self._gw_builder_append
+    if builder_append is None and not self._gw_builder_tried:
+      self._gw_builder_tried = True
+      if _parquet_fast is not None and self._field_names is not None:
+        builder = _parquet_fast.make_record_batch_builder(
+            self._schema, self._field_names, self._effective_batch_size)
+        if builder is not None:
+          self._gw_builder = builder
+          builder_append = builder.append_row
+          self._gw_builder_append = builder_append
+    if builder_append is not None:
+      cnt = builder_append(row)
+      if cnt > 0:
+        if cnt >= self._effective_batch_size:
+          rb = self._gw_builder.finish()
+          self._gw_batches.append(rb)
+          self._gw_bytes += rb.nbytes
+          if self._gw_bytes >= self._row_group_buffer_size:
+            return (self._emit_gw_table(), )
+        return None
+      # Non-conforming row: flush prior rows and fall back to list buffering.
+      if self._gw_builder.count > 0:
+        rb = self._gw_builder.finish()
+        self._gw_batches.append(rb)
+        self._gw_bytes += rb.nbytes
+      self._gw_builder = None
+      self._gw_builder_append = None
+    self._gw_append(row)
+    if len(self._gw_buf) >= self._effective_batch_size:
+      self._flush_gw()
+      if self._gw_bytes >= self._row_group_buffer_size:
+        return (self._emit_gw_table(), )
+    return None
+
+  def finish_bundle(self):
+    if self._gw_builder is not None and self._gw_builder.count > 0:
+      rb = self._gw_builder.finish()
+      self._gw_batches.append(rb)
+      self._gw_bytes += rb.nbytes
+    if self._gw_buf:
+      self._flush_gw()
+    if self._gw_bytes > 0:
+      yield self._emit_gw_table()
+    self._reset_window_state()
 
 
 class _ArrowTableToBeamRows(DoFn):
@@ -470,7 +807,28 @@ class _ParquetSource(filebasedsource.FileBasedSource):
       start_offset = 0
 
     with self.open_file(file_name) as f:
-      pf = pq.ParquetFile(f)
+      source = f
+      if self._columns is None and start_offset == 0:
+        stop_offset = range_tracker.stop_position()
+        try:
+          file_size = f.seek(0, io.SEEK_END)
+          if file_size is None:
+            file_size = f.tell()
+          f.seek(0)
+        except (OSError, AttributeError, io.UnsupportedOperation):
+          file_size = -1
+        if (isinstance(file_size, int) and
+            0 < file_size <= _WHOLE_FILE_BUFFER_MAX_BYTES and
+            (stop_offset is None or stop_offset >= file_size)):
+          # Fetch small/medium unprojected full files in a single sequential
+          # read so PyArrow avoids a separate footer seek/GET and per-column
+          # Python file-object callbacks under the GIL.
+          raw = f.read(file_size)
+          if len(raw) == file_size:
+            source = pa.BufferReader(raw)
+          else:
+            f.seek(0)
+      pf = pq.ParquetFile(source)
 
       # find the first dictionary page (or data page if there's no dictionary
       # page available) offset after the given start_offset. This offset is also
@@ -510,7 +868,7 @@ class WriteToParquet(PTransform):
       file_path_prefix,
       schema=None,
       row_group_buffer_size=64 * 1024 * 1024,
-      record_batch_size=1000,
+      record_batch_size=10000,
       codec='none',
       use_deprecated_int96_timestamps=False,
       use_compliant_nested_type=False,
@@ -646,8 +1004,13 @@ class WriteToParquet(PTransform):
           arrow_type_compatibility.arrow_schema_from_beam_schema(beam_schema))
       convert_fn = _BeamRowsToArrowTable()
     else:
-      convert_fn = _RowDictionariesToArrowTable(
-          self._schema, self._row_group_buffer_size, self._record_batch_size)
+      if (pcoll.is_bounded and
+          isinstance(pcoll.windowing.windowfn, window.GlobalWindows)):
+        convert_fn = _GlobalWindowRowDictionariesToArrowTable(
+            self._schema, self._row_group_buffer_size, self._record_batch_size)
+      else:
+        convert_fn = _RowDictionariesToArrowTable(
+            self._schema, self._row_group_buffer_size, self._record_batch_size)
     if pcoll.is_bounded:
       return pcoll | ParDo(convert_fn) | Write(self._sink)
     else:

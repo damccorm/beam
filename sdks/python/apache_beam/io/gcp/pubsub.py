@@ -31,6 +31,7 @@ https://github.com/apache/beam/blob/master/sdks/python/OWNERS
 """
 
 # pytype: skip-file
+import datetime
 import logging
 import re
 import time
@@ -56,6 +57,11 @@ try:
 except ImportError:
   pubsub = None
 
+try:
+  from apache_beam.io.gcp import _pubsub_fast
+except ImportError:
+  _pubsub_fast = None
+
 __all__ = [
     'MultipleReadFromPubSub',
     'PubsubMessage',
@@ -65,6 +71,43 @@ __all__ = [
     'WriteStringsToPubSub',
     'WriteToPubSub'
 ]
+
+
+def _encode_varint(n: int) -> bytes:
+  if n < 0x80:
+    return bytes((n, ))
+  if n < 0x4000:
+    return bytes(((n & 0x7f) | 0x80, n >> 7))
+  out = bytearray()
+  while n >= 0x80:
+    out.append((n & 0x7f) | 0x80)
+    n >>= 7
+  out.append(n)
+  return bytes(out)
+
+
+def _decode_varint(buf: bytes, pos: int):
+  b = buf[pos]
+  pos += 1
+  if b < 0x80:
+    return b, pos
+  res = b & 0x7f
+  shift = 7
+  while True:
+    b = buf[pos]
+    pos += 1
+    res |= (b & 0x7f) << shift
+    if b < 0x80:
+      return res, pos
+    shift += 7
+
+
+_UTC = datetime.timezone.utc
+_FROM_TIMESTAMP = datetime.datetime.fromtimestamp
+try:
+  from proto.datetime_helpers import DatetimeWithNanoseconds as _DatetimeWithNanoseconds
+except ImportError:
+  _DatetimeWithNanoseconds = None
 
 
 class PubsubMessage(object):
@@ -86,6 +129,14 @@ class PubsubMessage(object):
     ordering_key: (str) If non-empty, identifies related messages for which
       publish order is respected by the PubSub subscription.
   """
+  __slots__ = (
+      'data',
+      'attributes',
+      'message_id',
+      '_publish_time',
+      '_publish_time_ts',
+      'ordering_key')
+
   def __init__(
       self,
       data,
@@ -99,8 +150,39 @@ class PubsubMessage(object):
     self.data = data
     self.attributes = attributes
     self.message_id = message_id
-    self.publish_time = publish_time
+    self._publish_time = publish_time
+    self._publish_time_ts = None
     self.ordering_key = ordering_key
+
+  @property
+  def publish_time(self):
+    pt = self._publish_time
+    if pt is None:
+      ts = self._publish_time_ts
+      if ts is not None:
+        secs, nanos = ts
+        if _pubsub_fast is not None and _DatetimeWithNanoseconds is not None:
+          pt = _pubsub_fast.make_publish_time(
+              secs, nanos, _DatetimeWithNanoseconds)
+        else:
+          dt = _FROM_TIMESTAMP(secs, _UTC)
+          pt = _DatetimeWithNanoseconds(
+              dt.year,
+              dt.month,
+              dt.day,
+              dt.hour,
+              dt.minute,
+              dt.second,
+              nanosecond=nanos,
+              tzinfo=_UTC) if _DatetimeWithNanoseconds is not None else dt
+        self._publish_time = pt
+        self._publish_time_ts = None
+    return pt
+
+  @publish_time.setter
+  def publish_time(self, value):
+    self._publish_time = value
+    self._publish_time_ts = None
 
   def __hash__(self):
     return hash((self.data, frozenset(self.attributes.items())))
@@ -123,6 +205,103 @@ class PubsubMessage(object):
     Returns:
       A new PubsubMessage object.
     """
+    if _pubsub_fast is not None and type(proto_msg) is bytes:
+      decoded = _pubsub_fast.decode_pubsub_message(
+          proto_msg, PubsubMessage, _DatetimeWithNanoseconds)
+      if decoded is not None:
+        return decoded
+    if isinstance(proto_msg, (bytes, bytearray)):
+      try:
+        data = b''
+        attributes = {}
+        message_id = ''
+        publish_time = None
+        ordering_key = ''
+        i = 0
+        n = len(proto_msg)
+        while i < n:
+          tag = proto_msg[i]
+          i += 1
+          if tag == 0x0a:  # field 1: bytes data
+            ln, i = _decode_varint(proto_msg, i)
+            end = i + ln
+            if end > n:
+              raise ValueError('Truncated data')
+            data = bytes(proto_msg[i:end])
+            i = end
+          elif tag == 0x12:  # field 2: map<string, string> attributes
+            ln, i = _decode_varint(proto_msg, i)
+            end = i + ln
+            if end > n:
+              raise ValueError('Truncated attribute entry')
+            k = ''
+            v = ''
+            while i < end:
+              ft = proto_msg[i]
+              i += 1
+              fln, i = _decode_varint(proto_msg, i)
+              fend = i + fln
+              if fend > end:
+                raise ValueError('Truncated attribute field')
+              if ft == 0x0a:
+                k = proto_msg[i:fend].decode('utf-8')
+              elif ft == 0x12:
+                v = proto_msg[i:fend].decode('utf-8')
+              else:
+                raise ValueError('Unknown attribute wire tag')
+              i = fend
+            attributes[k] = v
+          elif tag == 0x1a:  # field 3: string message_id
+            ln, i = _decode_varint(proto_msg, i)
+            end = i + ln
+            if end > n:
+              raise ValueError('Truncated message_id')
+            message_id = proto_msg[i:end].decode('utf-8')
+            i = end
+          elif tag == 0x22:  # field 4: google.protobuf.Timestamp publish_time
+            ln, i = _decode_varint(proto_msg, i)
+            end = i + ln
+            if end > n:
+              raise ValueError('Truncated publish_time')
+            if _DatetimeWithNanoseconds is None:
+              raise ValueError('Fallback for publish_time')
+            secs = 0
+            nanos = 0
+            while i < end:
+              ft = proto_msg[i]
+              i += 1
+              val, i = _decode_varint(proto_msg, i)
+              if ft == 0x08:
+                if val >= (1 << 63):
+                  raise ValueError('Negative timestamp fallback')
+                secs = val
+              elif ft == 0x10:
+                nanos = val
+              else:
+                raise ValueError('Unknown timestamp tag')
+            dt = _FROM_TIMESTAMP(secs, _UTC)
+            publish_time = _DatetimeWithNanoseconds(
+                dt.year,
+                dt.month,
+                dt.day,
+                dt.hour,
+                dt.minute,
+                dt.second,
+                nanosecond=nanos,
+                tzinfo=_UTC)
+          elif tag == 0x2a:  # field 5: string ordering_key
+            ln, i = _decode_varint(proto_msg, i)
+            end = i + ln
+            if end > n:
+              raise ValueError('Truncated ordering_key')
+            ordering_key = proto_msg[i:end].decode('utf-8')
+            i = end
+          else:
+            raise ValueError('Unknown wire tag')
+        return PubsubMessage(
+            data, attributes, message_id, publish_time, ordering_key)
+      except Exception:
+        pass
     msg = pubsub.types.PubsubMessage.deserialize(proto_msg)
     # Convert ScalarMapContainer to dict.
     attributes = dict(msg.attributes)
@@ -150,21 +329,8 @@ class PubsubMessage(object):
       https://cloud.google.com/pubsub/docs/reference/rpc/google.pubsub.v1#google.pubsub.v1.PubsubMessage
       containing the payload of this object.
     """
-    if len(self.data) > (10_000_000):
-      raise ValueError('A pubsub message data field must not exceed 10MB')
-
-    if self.attributes:
-      if len(self.attributes) > 100:
-        raise ValueError(
-            'A pubsub message must not have more than 100 attributes.')
-      for key, value in self.attributes.items():
-        if len(key) > 256:
-          raise ValueError(
-              'A pubsub message attribute key must not exceed 256 bytes.')
-        if len(value) > 1024:
-          raise ValueError(
-              'A pubsub message attribute value must not exceed 1024 bytes')
-
+    data = self.data
+    attributes = self.attributes
     message_id = None
     publish_time = None
     if not for_publish:
@@ -172,17 +338,86 @@ class PubsubMessage(object):
         message_id = self.message_id
         if self.publish_time:
           publish_time = self.publish_time
+    ordering_key = self.ordering_key
 
-    if len(self.ordering_key) > 1024:
+    if publish_time is None and _pubsub_fast is not None and type(data) is bytes:
+      serialized = _pubsub_fast.encode_pubsub_message(
+          data, attributes, message_id, ordering_key)
+      if serialized is not None:
+        return serialized
+
+    if len(data) > (10_000_000):
+      raise ValueError('A pubsub message data field must not exceed 10MB')
+
+    if attributes:
+      if len(attributes) > 100:
+        raise ValueError(
+            'A pubsub message must not have more than 100 attributes.')
+      for key, value in attributes.items():
+        if len(key) > 256:
+          raise ValueError(
+              'A pubsub message attribute key must not exceed 256 bytes.')
+        if len(value) > 1024:
+          raise ValueError(
+              'A pubsub message attribute value must not exceed 1024 bytes')
+
+    if len(ordering_key) > 1024:
       raise ValueError(
           'A pubsub message ordering key must not exceed 1024 bytes.')
 
+    if publish_time is None and isinstance(data, (bytes, bytearray)):
+      parts = []
+      if data:
+        parts.append(b'\x0a')
+        parts.append(_encode_varint(len(data)))
+        parts.append(data)
+      if attributes:
+        for k, v in attributes.items():
+          if not isinstance(k, str) or not isinstance(v, str):
+            parts = None
+            break
+          kb = k.encode('utf-8')
+          vb = v.encode('utf-8')
+          entry_parts = []
+          elen = 0
+          if kb:
+            kv = _encode_varint(len(kb))
+            entry_parts.extend((b'\x0a', kv, kb))
+            elen += 1 + len(kv) + len(kb)
+          if vb:
+            vv = _encode_varint(len(vb))
+            entry_parts.extend((b'\x12', vv, vb))
+            elen += 1 + len(vv) + len(vb)
+          parts.append(b'\x12')
+          parts.append(_encode_varint(elen))
+          parts.extend(entry_parts)
+      if parts is not None:
+        if message_id:
+          if isinstance(message_id, str):
+            mb = message_id.encode('utf-8')
+            parts.extend((b'\x1a', _encode_varint(len(mb)), mb))
+          else:
+            parts = None
+      if parts is not None and ordering_key:
+        if isinstance(ordering_key, str):
+          ob = ordering_key.encode('utf-8')
+          parts.extend((b'\x2a', _encode_varint(len(ob)), ob))
+        else:
+          parts = None
+      if parts is not None:
+        serialized = b''.join(parts)
+        if len(serialized) > (10_000_000):
+          raise ValueError(
+              'Serialized pubsub message exceeds the publish request limit of '
+              '10MB')
+        return serialized
+
     msg = pubsub.types.PubsubMessage(
-        data=self.data,
-        attributes=self.attributes,
+        data=data,
+        attributes=attributes,
         message_id=message_id,
         publish_time=publish_time,
-        ordering_key=self.ordering_key)
+        ordering_key=ordering_key)
     serialized = pubsub.types.PubsubMessage.serialize(msg)
     if len(serialized) > (10_000_000):
       raise ValueError(
@@ -295,8 +530,9 @@ class _AddMetricsPassThrough(DoFn):
     self.reported_lineage = False
 
   def process(self, element: bytes):
-    self.report_lineage_once()
-    yield element
+    if not self.reported_lineage:
+      self.report_lineage_once()
+    return (element, )
 
   def report_lineage_once(self):
     if not self.reported_lineage:
@@ -365,8 +601,9 @@ class _AddMetricsAndMap(DoFn):
     self.reported_lineage = False
 
   def process(self, element):
-    self.report_lineage_once()
-    yield self.fn(element)
+    if not self.reported_lineage:
+      self.report_lineage_once()
+    return (self.fn(element), )
 
   def report_lineage_once(self):
     if not self.reported_lineage:
@@ -430,6 +667,20 @@ class WriteToPubSub(PTransform):
 
   @staticmethod
   def bytes_to_proto_str(element: Union[bytes, str]) -> bytes:
+    if type(element) is bytes and _pubsub_fast is not None:
+      return _pubsub_fast.encode_bytes_only(element)
+    if isinstance(element, (bytes, bytearray)):
+      n = len(element)
+      if n == 0:
+        return b''
+      if n > 10_000_000:
+        raise ValueError('A pubsub message data field must not exceed 10MB')
+      header = b'\x0a' + _encode_varint(n)
+      if len(header) + n > 10_000_000:
+        raise ValueError(
+            'Serialized pubsub message exceeds the publish request limit of '
+            '10MB')
+      return header + element
     msg = PubsubMessage(element, {})
     return msg._to_proto_str(for_publish=True)
 

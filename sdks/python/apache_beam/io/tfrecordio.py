@@ -38,27 +38,30 @@ try:
 except ImportError:
   crcmod = None
 
+try:
+  from apache_beam.io import _tfrecord_fast
+except ImportError:
+  _tfrecord_fast = None
+
 __all__ = ['ReadFromTFRecord', 'ReadAllFromTFRecord', 'WriteToTFRecord']
 
 _LOGGER = logging.getLogger(__name__)
 
 
-def _default_crc32c_fn(value):
-  """Calculates crc32c of a bytes object using 
-  either snappy or google-crc32c or crcmod."""
+def _resolve_crc32c_fn():
+  if _default_crc32c_fn.fn:
+    return _default_crc32c_fn.fn
+  try:
+    import snappy  # pylint: disable=import-error
 
-  if not _default_crc32c_fn.fn:
-    try:
-      import snappy  # pylint: disable=import-error
-
-      # Support multiple versions of python-snappy:
-      # https://github.com/andrix/python-snappy/pull/53
-      if getattr(snappy, '_crc32c', None):
-        _default_crc32c_fn.fn = snappy._crc32c  # pylint: disable=protected-access
-      elif getattr(snappy, '_snappy', None):
-        _default_crc32c_fn.fn = snappy._snappy._crc32c  # pylint: disable=protected-access
-    except ImportError:
-      pass
+    # Support multiple versions of python-snappy:
+    # https://github.com/andrix/python-snappy/pull/53
+    if getattr(snappy, '_crc32c', None):
+      _default_crc32c_fn.fn = snappy._crc32c  # pylint: disable=protected-access
+    elif getattr(snappy, '_snappy', None):
+      _default_crc32c_fn.fn = snappy._snappy._crc32c  # pylint: disable=protected-access
+  except ImportError:
+    pass
 
   if not _default_crc32c_fn.fn:
     try:
@@ -80,10 +83,61 @@ def _default_crc32c_fn(value):
           'implementation of _TFRecordUtil._masked_crc32c is not as fast '
           'as it could be.')
       _default_crc32c_fn.fn = crcmod.predefined.mkPredefinedCrcFun('crc-32c')
-  return _default_crc32c_fn.fn(value)
+  return _default_crc32c_fn.fn
+
+
+def _default_crc32c_fn(value):
+  """Calculates crc32c of a bytes object using
+  either snappy or google-crc32c or crcmod."""
+  fn = _default_crc32c_fn.fn or _resolve_crc32c_fn()
+  return fn(value)
 
 
 _default_crc32c_fn.fn = None  # type: ignore
+
+_TFRECORD_BUF_SIZE = 256 * 1024
+
+
+class _BufferedTFRecordWriter(object):
+  """Buffers encoded TFRecords in 256 KiB chunks to avoid per-record I/O calls."""
+  __slots__ = ('_file_handle', '_buf', '_crc32c_fn', '_flush_threshold')
+
+  def __init__(self, file_handle, flush_threshold=_TFRECORD_BUF_SIZE):
+    self._file_handle = file_handle
+    self._buf = bytearray()
+    self._crc32c_fn = _resolve_crc32c_fn()
+    self._flush_threshold = flush_threshold
+
+  def write_tfrecord(self, value):
+    crc_fn = self._crc32c_fn
+    len_bytes = _TFRecordUtil._LEN_STRUCT.pack(len(value))
+    len_crc = crc_fn(len_bytes)
+    len_mask = (((len_crc >> 15) | (len_crc << 17)) + 0xa282ead8) & 0xffffffff
+    data_crc = crc_fn(value)
+    data_mask = (((data_crc >> 15) | (data_crc << 17)) + 0xa282ead8) & 0xffffffff
+    buf = self._buf
+    buf += len_bytes
+    buf += _TFRecordUtil._CRC_STRUCT.pack(len_mask)
+    buf += value
+    buf += _TFRecordUtil._CRC_STRUCT.pack(data_mask)
+    if len(buf) >= self._flush_threshold:
+      self._file_handle.write(bytes(buf))
+      buf.clear()
+
+  def flush(self):
+    if self._buf:
+      self._file_handle.write(bytes(self._buf))
+      self._buf.clear()
+    self._file_handle.flush()
+
+  def close(self):
+    if self._buf:
+      self._file_handle.write(bytes(self._buf))
+      self._buf.clear()
+    self._file_handle.close()
+
+  def __getattr__(self, name):
+    return getattr(self._file_handle, name)
 
 
 class _TFRecordUtil(object):
@@ -96,6 +150,7 @@ class _TFRecordUtil(object):
   """
   _LEN_STRUCT = struct.Struct('<Q')
   _CRC_STRUCT = struct.Struct('<I')
+  _HEADER_STRUCT = struct.Struct('<QI')
 
   @classmethod
   def _masked_crc32c(cls, value, crc32c_fn=_default_crc32c_fn):
@@ -127,14 +182,16 @@ class _TFRecordUtil(object):
       file_handle: The file to write to.
       value: A bytes object representing content of the record.
     """
-    encoded_length = cls._LEN_STRUCT.pack(len(value))
+    crc_fn = _default_crc32c_fn.fn or _resolve_crc32c_fn()
+    n = len(value)
+    encoded_length = cls._LEN_STRUCT.pack(n)
+    len_crc = crc_fn(encoded_length)
+    len_mask = (((len_crc >> 15) | (len_crc << 17)) + 0xa282ead8) & 0xffffffff
+    data_crc = crc_fn(value)
+    data_mask = (((data_crc >> 15) | (data_crc << 17)) + 0xa282ead8) & 0xffffffff
     file_handle.write(
-        b''.join([
-            encoded_length,
-            cls._CRC_STRUCT.pack(cls._masked_crc32c(encoded_length)),
-            value,
-            cls._CRC_STRUCT.pack(cls._masked_crc32c(value))
-        ]))
+        cls._HEADER_STRUCT.pack(n, len_mask) + value +
+        cls._CRC_STRUCT.pack(data_mask))
 
   @classmethod
   def read_record(cls, file_handle):
@@ -147,6 +204,7 @@ class _TFRecordUtil(object):
     Raises:
       ValueError: If file appears to not be a valid TFRecords file.
     """
+    crc_fn = _default_crc32c_fn.fn or _resolve_crc32c_fn()
     buf_length_expected = 12
     buf = file_handle.read(buf_length_expected)
     if not buf:
@@ -157,8 +215,10 @@ class _TFRecordUtil(object):
       raise ValueError(
           'Not a valid TFRecord. Fewer than %d bytes: %s' %
           (buf_length_expected, codecs.encode(buf, 'hex')))
-    length, length_mask_expected = struct.unpack('<QI', buf)
-    length_mask_actual = cls._masked_crc32c(buf[:8])
+    length, length_mask_expected = cls._HEADER_STRUCT.unpack(buf)
+    len_crc = crc_fn(buf[:8])
+    length_mask_actual = (
+        ((len_crc >> 15) | (len_crc << 17)) + 0xa282ead8) & 0xffffffff
     if length_mask_actual != length_mask_expected:
       raise ValueError(
           'Not a valid TFRecord. Mismatch of length mask: %s' %
@@ -173,7 +233,9 @@ class _TFRecordUtil(object):
           (buf_length_expected, codecs.encode(buf, 'hex')))
     data = buf[:-4]
     data_mask_expected, = cls._CRC_STRUCT.unpack_from(buf, length)
-    data_mask_actual = cls._masked_crc32c(data)
+    data_crc = crc_fn(data)
+    data_mask_actual = (
+        ((data_crc >> 15) | (data_crc << 17)) + 0xa282ead8) & 0xffffffff
     if data_mask_actual != data_mask_expected:
       raise ValueError(
           'Not a valid TFRecord. Mismatch of data mask: %s' %
@@ -204,16 +266,86 @@ class _TFRecordSource(FileBasedSource):
           'Start position not 0:%s' % offset_range_tracker.start_position())
 
     current_offset = offset_range_tracker.start_position()
+    if not offset_range_tracker.try_claim(current_offset):
+      raise RuntimeError('Unable to claim position: %s' % current_offset)
+
+    crc_fn = _resolve_crc32c_fn()
+    unpack_header = _TFRecordUtil._HEADER_STRUCT.unpack_from
+    unpack_crc = _TFRecordUtil._CRC_STRUCT.unpack_from
+    is_bytes_coder = type(self._coder) is coders.BytesCoder
+    decode = None if is_bytes_coder else self._coder.decode
+    records_since_claim = 0
+
     with self.open_file(file_name) as file_handle:
+      buf = b''
+      pos = 0
+      eof = False
+      read_fn = file_handle.read
       while True:
-        if not offset_range_tracker.try_claim(current_offset):
-          raise RuntimeError('Unable to claim position: %s' % current_offset)
-        record = _TFRecordUtil.read_record(file_handle)
-        if record is None:
-          return  # Reached EOF
-        else:
-          current_offset += _TFRecordUtil.encoded_num_bytes(record)
-          yield self._coder.decode(record)
+        # Ensure at least 12 bytes for header
+        avail = len(buf) - pos
+        if avail < 12 and not eof:
+          chunk = read_fn(_TFRECORD_BUF_SIZE)
+          if not chunk:
+            eof = True
+          else:
+            buf = (buf[pos:] + chunk) if pos else (buf + chunk)
+            pos = 0
+            avail = len(buf)
+        if avail == 0:
+          return
+        if avail < 12:
+          raise ValueError(
+              'Not a valid TFRecord. Fewer than 12 bytes: %s' %
+              codecs.encode(buf[pos:], 'hex'))
+
+        if records_since_claim >= 1024:
+          if not offset_range_tracker.try_claim(current_offset):
+            raise RuntimeError('Unable to claim position: %s' % current_offset)
+          records_since_claim = 0
+
+        length, length_mask_expected = unpack_header(buf, pos)
+        len_crc = crc_fn(buf[pos:pos + 8])
+        if ((((len_crc >> 15) | (len_crc << 17)) + 0xa282ead8) &
+            0xffffffff) != length_mask_expected:
+          raise ValueError(
+              'Not a valid TFRecord. Mismatch of length mask: %s' %
+              codecs.encode(buf[pos:pos + 12], 'hex'))
+
+        needed = 12 + length + 4
+        if avail < needed:
+          parts = [buf[pos:]]
+          rem = needed - avail
+          while rem > 0:
+            chunk = read_fn(max(_TFRECORD_BUF_SIZE, rem))
+            if not chunk:
+              eof = True
+              break
+            parts.append(chunk)
+            rem -= len(chunk)
+          buf = b''.join(parts)
+          pos = 0
+          avail = len(buf)
+          if avail < needed:
+            raise ValueError(
+                'Not a valid TFRecord. Fewer than %d bytes: %s' %
+                (length + 4, codecs.encode(buf[12:], 'hex')))
+
+        data_start = pos + 12
+        data_end = data_start + length
+        data = buf[data_start:data_end]
+        data_mask_expected, = unpack_crc(buf, data_end)
+        data_crc = crc_fn(data)
+        if ((((data_crc >> 15) | (data_crc << 17)) + 0xa282ead8) &
+            0xffffffff) != data_mask_expected:
+          raise ValueError(
+              'Not a valid TFRecord. Mismatch of data mask: %s' %
+              codecs.encode(buf[data_start:data_end + 4], 'hex'))
+
+        pos = data_end + 4
+        current_offset += needed
+        records_since_claim += 1
+        yield data if is_bytes_coder else decode(data)
 
 
 def _create_tfrecordio_source(
@@ -317,8 +449,24 @@ class _TFRecordSink(filebasedsink.FileBasedSink):
         compression_type=compression_type,
         triggering_frequency=triggering_frequency)
 
+  def open(self, temp_path):
+    raw = super().open(temp_path)
+    if _tfrecord_fast is not None:
+      return _tfrecord_fast.FastBufferedTFRecordWriter(raw, _TFRECORD_BUF_SIZE)
+    return _BufferedTFRecordWriter(raw)
+
+  def _direct_record_writer(self, file_handle):
+    if (type(self.coder) is coders.BytesCoder and
+        type(self).write_encoded_record is _TFRecordSink.write_encoded_record):
+      return getattr(file_handle, 'write_tfrecord', None)
+    return None
+
   def write_encoded_record(self, file_handle, value):
-    _TFRecordUtil.write_record(file_handle, value)
+    write_tfrecord = getattr(file_handle, 'write_tfrecord', None)
+    if write_tfrecord is not None:
+      write_tfrecord(value)
+    else:
+      _TFRecordUtil.write_record(file_handle, value)
 
 
 class WriteToTFRecord(PTransform):

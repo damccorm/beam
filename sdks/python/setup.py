@@ -145,6 +145,10 @@ try:
     extensions = cythonize0(*args, **kwargs)
     for e in extensions:
       e.include_dirs.append(numpy.get_include())
+      if (e.name == 'apache_beam.io._avro_fast' and sys.platform != 'win32' and
+          os.path.exists('/usr/include/zlib.h')):
+        e.libraries.append('z')
+        e.define_macros.append(('BEAM_HAVE_ZLIB', '1'))
     return extensions
 except ImportError:
   warnings.warn(

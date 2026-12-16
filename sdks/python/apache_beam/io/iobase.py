@@ -1336,15 +1336,29 @@ class _WriteBundleDoFn(core.DoFn):
 
   def start_bundle(self):
     self.writer = None
+    self._write_fn = None
+    self._at_capacity_fn = None
 
   def process(self, element, init_result):
-    if self.writer is None:
+    write_fn = self._write_fn
+    if write_fn is None:
       # We ignore UUID collisions here since they are extremely rare.
-      self.writer = self.sink.open_writer(init_result, str(uuid.uuid4()))
-    self.writer.write(element)
-    if self.writer.at_capacity():
-      yield self.writer.close()
+      writer = self.sink.open_writer(init_result, str(uuid.uuid4()))
+      self.writer = writer
+      write_fn = getattr(writer, '_fast_write', None) or writer.write
+      self._write_fn = write_fn
+      self._at_capacity_fn = (
+          writer.at_capacity
+          if getattr(writer, '_has_capacity_limit', True) else None)
+    write_fn(element)
+    at_cap = self._at_capacity_fn
+    if at_cap is not None and at_cap():
+      res = self.writer.close()
       self.writer = None
+      self._write_fn = None
+      self._at_capacity_fn = None
+      return (res, )
+    return None
 
   def finish_bundle(self):
     if self.writer is not None:

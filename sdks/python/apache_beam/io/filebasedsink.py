@@ -19,6 +19,7 @@
 
 # pytype: skip-file
 
+import functools
 import glob
 import logging
 import os
@@ -580,6 +581,34 @@ class FileBasedSinkWriter(iobase.Writer):
     self.temp_shard_path = temp_shard_path
     self.temp_handle = self.sink.open(temp_shard_path)
     self.num_records_written = 0
+    self._has_capacity_limit = True
+    self._fast_write = None
+    if (type(self) is FileBasedSinkWriter and not sink.max_records_per_shard and
+        not sink.max_bytes_per_shard and 'write_record' not in sink.__dict__):
+      self._has_capacity_limit = False
+      fh = self.temp_handle
+      if (type(sink).write_record is FileBasedSink.write_record and
+          'write_encoded_record' not in sink.__dict__):
+        direct_getter = getattr(sink, '_direct_record_writer', None)
+        direct_fn = direct_getter(fh) if direct_getter is not None else None
+        if direct_fn is not None:
+          self._fast_write = direct_fn
+        else:
+          encode_impl = sink.coder.get_impl().encode
+          write_enc = sink.write_encoded_record
+
+          def _fast_write_encoded(
+              value, _fh=fh, _enc=encode_impl, _we=write_enc):
+            _we(_fh, _enc(value))
+
+          self._fast_write = _fast_write_encoded
+      else:
+        direct_getter = getattr(sink, '_direct_record_writer', None)
+        direct_fn = direct_getter(fh) if direct_getter is not None else None
+        if direct_fn is not None:
+          self._fast_write = direct_fn
+        else:
+          self._fast_write = functools.partial(sink.write_record, fh)
 
   def write(self, value):
     self.num_records_written += 1

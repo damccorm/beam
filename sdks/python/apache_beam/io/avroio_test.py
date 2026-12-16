@@ -991,6 +991,100 @@ class WriteStreamingTest(unittest.TestCase):
         "expected %d files, but got: %d" % (num_shards, len(file_names)))
 
 
+class FastAvroCodecParityTest(unittest.TestCase):
+  def test_fast_codec_logical_types_and_codecs_parity(self):
+    try:
+      from apache_beam.io import _avro_fast
+    except ImportError:
+      self.skipTest('Cython _avro_fast extension not built')
+    import datetime
+    import io
+    schema = fastavro.parse_schema({
+        'type': 'record',
+        'name': 'FastParityRec',
+        'fields': [
+            {
+                'name': 'ts_us',
+                'type': [
+                    'null', {
+                        'type': 'long', 'logicalType': 'timestamp-micros'
+                    }
+                ],
+            },
+            {
+                'name': 'ts_ms',
+                'type': [
+                    'null', {
+                        'type': 'long', 'logicalType': 'timestamp-millis'
+                    }
+                ],
+            },
+            {
+                'name': 'dt',
+                'type': ['null', {
+                    'type': 'int', 'logicalType': 'date'
+                }],
+            },
+            {'name': 'i32', 'type': ['null', 'int']},
+            {'name': 'i64', 'type': ['null', 'long']},
+            {'name': 'f32', 'type': ['null', 'float']},
+            {'name': 'f64', 'type': ['null', 'double']},
+            {'name': 'flag', 'type': ['null', 'boolean']},
+            {'name': 'txt', 'type': ['null', 'string']},
+            {'name': 'raw', 'type': ['null', 'bytes']},
+            {'name': 'arr', 'type': {'type': 'array', 'items': 'string'}},
+            {'name': 'mp', 'type': {'type': 'map', 'values': 'long'}},
+        ],
+    })
+    spec = _avro_fast.compile_schema(schema)
+    self.assertIsNotNone(spec)
+    utc = datetime.timezone.utc
+    tz_plus2 = datetime.timezone(datetime.timedelta(hours=2))
+    rows = [
+        {
+            'ts_us': datetime.datetime(1970, 1, 1, tzinfo=utc),
+            'ts_ms': datetime.datetime(1970, 1, 1, tzinfo=utc),
+            'dt': datetime.date(1970, 1, 1),
+            'i32': 0, 'i64': 0, 'f32': 0.0, 'f64': 0.0, 'flag': False,
+            'txt': '', 'raw': b'', 'arr': [], 'mp': {},
+        },
+        {
+            'ts_us': datetime.datetime(1969, 12, 31, 23, 59, 59, 999999, tzinfo=utc),
+            'ts_ms': datetime.datetime(1969, 12, 31, 23, 59, 59, 999000, tzinfo=utc),
+            'dt': datetime.date(1969, 12, 31),
+            'i32': -2147483648, 'i64': -(1 << 62), 'f32': -1.5, 'f64': -1e100,
+            'flag': True, 'txt': 'hello \u65e5\u672c\u8a9e', 'raw': b'\x00\xff',
+            'arr': ['a', 'b'], 'mp': {'k': -42},
+        },
+        {
+            'ts_us': datetime.datetime(2026, 12, 11, 15, 30, 0, 123456, tzinfo=tz_plus2),
+            'ts_ms': 1796998400123,
+            'dt': datetime.date(2024, 2, 29),
+            'i32': None, 'i64': None, 'f32': None, 'f64': None, 'flag': None,
+            'txt': None, 'raw': None, 'arr': [], 'mp': {},
+        },
+    ]
+    for codec in ('null', 'deflate'):
+      bio_fast = io.BytesIO()
+      fw = _avro_fast.FastAvroBlockWriter(
+          bio_fast, schema, spec, codec=codec, sync_interval=64)
+      for r in rows:
+        fw.write(r)
+      fw.flush()
+      bio_ref = io.BytesIO()
+      fastavro.writer(bio_ref, schema, rows, codec=codec, sync_interval=64)
+      bio_fast.seek(0)
+      bio_ref.seek(0)
+      expected = list(fastavro.reader(bio_ref))
+      self.assertEqual(list(fastavro.reader(bio_fast)), expected)
+      bio_ref.seek(0)
+      decoded = []
+      for blk in fastavro.block_reader(bio_ref):
+        decoded.extend(
+            _avro_fast.decode_records(blk.bytes_.getbuffer(), spec, blk.num_records))
+      self.assertEqual(decoded, expected)
+
+
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
   unittest.main()

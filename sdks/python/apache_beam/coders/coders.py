@@ -929,8 +929,18 @@ class PickleCoder(_PickleCoderBase):
   def _create_impl(self):
     dumps = pickle.dumps
     protocol = pickle.HIGHEST_PROTOCOL
+
+    def _estimate_size(x):
+      # Avoid pickling multi-MB PyArrow tables/record batches solely for
+      # OpCounter byte-size sampling.
+      if type(x).__module__ == 'pyarrow.lib':
+        nbytes = getattr(x, 'nbytes', None)
+        if isinstance(nbytes, int) and nbytes >= 0:
+          return nbytes
+      return len(dumps(x, protocol))
+
     return coder_impl.CallbackCoderImpl(
-        lambda x: dumps(x, protocol), pickle.loads)
+        lambda x: dumps(x, protocol), pickle.loads, _estimate_size)
 
   def as_deterministic_coder(self, step_label, error_message=None):
     _LOGGER.warning(

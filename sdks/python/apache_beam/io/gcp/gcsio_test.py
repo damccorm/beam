@@ -999,6 +999,367 @@ class TestCreateStorageClientUniverseDomain(unittest.TestCase):
         "https://storage.%s" % _TPC_UNIVERSE_DOMAIN)
 
 
+@unittest.skipIf(NotFound is None, 'GCP dependencies are not installed')
+class TestBeamBlobReaderWriterAsync(unittest.TestCase):
+  """Tests for BeamBlobReader async read-ahead and BeamBlobWriter pipelining."""
+  class _RangeBlob(object):
+    def __init__(self, data: bytes, fail_at_start=None, delay_s: float = 0.0):
+      self._data = data
+      self.size = None
+      self.chunk_size = None
+      self.bucket = mock.Mock(name='bucket')
+      self.bucket.name = 'async-test-bucket'
+      self.calls = []
+      self._fail_at_start = fail_at_start
+      self._delay_s = delay_s
+
+    def reload(self, **kwargs):
+      self.size = len(self._data)
+
+    def download_as_bytes(self, start=None, end=None, **kwargs):
+      if self._delay_s:
+        import time as _t
+        _t.sleep(self._delay_s)
+      s = 0 if start is None else start
+      self.calls.append((s, end))
+      if self._fail_at_start is not None and s >= self._fail_at_start:
+        raise RuntimeError(f"injected failure at {s}")
+      if s >= len(self._data):
+        from google.api_core.exceptions import RequestRangeNotSatisfiable
+        raise RequestRangeNotSatisfiable("EOF")
+      if end is None:
+        return self._data[s:]
+      return self._data[s:end + 1]
+
+  class _UploadBlob(object):
+    def __init__(self, fail_on_chunk=None):
+      self.chunk_size = None
+      self.bucket = mock.Mock()
+      self.bucket.name = 'async-upload-bucket'
+      self.bucket.client = mock.Mock()
+      self.uploaded = bytearray()
+      self.terminated = False
+      self._fail_on_chunk = fail_on_chunk
+      self._chunk_calls = 0
+
+    def _initiate_resumable_upload(
+        self, client, stream, content_type, total_bytes, chunk_size=None,
+        **kwargs):
+      blob = self
+
+      class _FakeUpload(object):
+        upload_url = 'https://example.invalid/upload'
+
+        def transmit_next_chunk(self, transport, **kw):
+          blob._chunk_calls += 1
+          if (blob._fail_on_chunk is not None and
+              blob._chunk_calls == blob._fail_on_chunk):
+            raise RuntimeError("injected upload error")
+          chunk = stream.read(chunk_size)
+          blob.uploaded.extend(chunk)
+
+      class _FakeTransport(object):
+        def delete(self, url):
+          blob.terminated = True
+
+      return _FakeUpload(), _FakeTransport()
+
+  def test_reader_sequential_async_readahead_and_eof(self):
+    cs = 256 * 1024
+    # Exact multiple (2 * cs) and non-multiple (2 * cs + 12345)
+    for size in (cs * 2, cs * 2 + 12345, cs // 2):
+      payload = os.urandom(size)
+      blob = self._RangeBlob(payload)
+      out = bytearray()
+      with gcsio.BeamBlobReader(blob, chunk_size=cs) as r:
+        while True:
+          part = r.read(65536)
+          if not part:
+            break
+          out.extend(part)
+        self.assertEqual(r.tell(), size)
+        self.assertEqual(r.read(16), b'')
+      self.assertTrue(r.closed)
+      self.assertEqual(bytes(out), payload)
+
+  def test_reader_parquet_seek_pattern_and_in_chunk_cache(self):
+    cs = 256 * 1024
+    payload = os.urandom(cs * 3 + 777)
+    blob = self._RangeBlob(payload)
+    with gcsio.BeamBlobReader(blob, chunk_size=cs) as r:
+      # Footer seek from EOF
+      end_pos = r.seek(0, 2)
+      self.assertEqual(end_pos, len(payload))
+      r.seek(len(payload) - 1024, 0)
+      self.assertEqual(r.read(1024), payload[-1024:])
+      # Seek back to start and read in small blocks (should reuse cached chunk)
+      r.seek(4, 0)
+      first = r.read(4096)
+      self.assertEqual(first, payload[4:4 + 4096])
+      calls_after_first = len(blob.calls)
+      # Seek backwards inside cached chunk -> 0 extra downloads
+      r.seek(100, 0)
+      buf = bytearray(2048)
+      n = r.readinto(buf)
+      self.assertEqual(n, 2048)
+      self.assertEqual(bytes(buf), payload[100:100 + 2048])
+      self.assertEqual(len(blob.calls), calls_after_first)
+      # Read rest to EOF
+      rest = r.read(-1)
+      self.assertEqual(rest, payload[100 + 2048:])
+      self.assertEqual(r.tell(), len(payload))
+      with self.assertRaises(ValueError):
+        r.seek(-10, 0)
+
+  def test_reader_prefetch_error_propagates(self):
+    cs = 256 * 1024
+    payload = os.urandom(cs * 3)
+    blob = self._RangeBlob(payload, fail_at_start=cs)
+    with gcsio.BeamBlobReader(blob, chunk_size=cs) as r:
+      self.assertEqual(r.read(cs), payload[:cs])
+      with self.assertRaisesRegex(RuntimeError, "injected failure"):
+        r.read(cs)
+
+  def test_writer_async_pipelined_and_small_sync(self):
+    cs = 256 * 1024
+    for size in (0, 1234, cs, cs * 2, cs * 2 + 54321):
+      payload = os.urandom(size)
+      blob = self._UploadBlob()
+      w = gcsio.BeamBlobWriter(blob, 'application/octet-stream', chunk_size=cs)
+      off = 0
+      step = 70000
+      while off < size:
+        n = w.write(payload[off:off + step])
+        self.assertEqual(n, min(step, size - off))
+        off += step
+      self.assertEqual(w.tell(), size)
+      if size < cs:
+        self.assertIsNone(w._bg_thread)
+      else:
+        self.assertIsNotNone(w._bg_thread)
+      w.close()
+      self.assertTrue(w.closed)
+      self.assertEqual(bytes(blob.uploaded), payload)
+      self.assertFalse(blob.terminated)
+
+  def test_writer_async_error_propagation(self):
+    cs = 256 * 1024
+    blob = self._UploadBlob(fail_on_chunk=1)
+    w = gcsio.BeamBlobWriter(blob, 'application/octet-stream', chunk_size=cs)
+    with self.assertRaisesRegex(RuntimeError, "injected upload error"):
+      for _ in range(4):
+        w.write(b'x' * cs)
+      w.close()
+
+  def test_writer_terminate_on_context_exception(self):
+    cs = 256 * 1024
+    blob = self._UploadBlob()
+    with self.assertRaisesRegex(ValueError, "boom"):
+      with gcsio.BeamBlobWriter(
+          blob, 'application/octet-stream', chunk_size=cs) as w:
+        # Write enough chunks to exceed the bounded queue so chunk 1 has definitely initiated upload.
+        for ch in (b'a', b'b', b'c', b'd', b'e', b'f'):
+          w.write(ch * cs)
+        raise ValueError("boom")
+    self.assertTrue(w.closed)
+    self.assertTrue(blob.terminated)
+
+  def test_single_shot_bytes_sink_and_reader(self):
+    sink = gcsio._SingleShotBytesSink()
+    self.assertEqual(sink.getvalue(), b'')
+    payload = b'abcdef' * 1024
+    self.assertEqual(sink.write(payload), len(payload))
+    # Single write returns the exact bytes object with zero copy.
+    self.assertIs(sink.getvalue(), payload)
+    # seek(0) clears state (used on decompressive-transcoding reset).
+    sink.seek(0)
+    self.assertEqual(sink.getvalue(), b'')
+    sink.write(b'part1-')
+    sink.write(bytearray(b'part2'))
+    self.assertEqual(sink.getvalue(), b'part1-part2')
+
+    if gcsio._SUPPORTS_SINGLE_SHOT_DOWNLOAD:
+      from google.cloud import storage as gcs_storage
+      blob = mock.MagicMock(spec=gcs_storage.Blob)
+      blob.chunk_size = None
+      blob.size = len(payload)
+      blob.bucket = mock.Mock()
+      blob.bucket.name = 'test-bucket'
+
+      def fake_download_to_file(file_obj, start=None, end=None, **kwargs):
+        self.assertTrue(kwargs.get('single_shot_download'))
+        s = 0 if start is None else start
+        e = len(payload) if end is None else end + 1
+        file_obj.write(payload[s:e])
+
+      blob.download_to_file.side_effect = fake_download_to_file
+      reader = gcsio.BeamBlobReader(blob, chunk_size=1024 * 1024)
+      self.assertTrue(reader._use_single_shot)
+      out = reader.read(len(payload))
+      self.assertIs(out, payload)
+      blob.download_to_file.assert_called_once()
+      blob.download_as_bytes.assert_not_called()
+
+  def test_parallel_striped_range_read(self):
+    from google.cloud import storage as gcs_storage
+    import threading
+
+    total = 28 * 1024 * 1024
+    # Deterministic non-repeating pattern so slice ordering bugs are caught.
+    unit = bytes(range(251))
+    payload = (unit * (total // len(unit) + 1))[:total]
+
+    client = mock.Mock()
+    bucket = gcs_storage.Bucket(client=client, name='test-bucket')
+    blob = gcs_storage.Blob('obj.parquet', bucket, generation=42)
+    blob._properties['size'] = str(total)
+
+    calls = []
+    calls_lock = threading.Lock()
+
+    def fake_download_to_file(self_blob, file_obj, start=None, end=None, **kw):
+      with calls_lock:
+        calls.append((self_blob, self_blob.generation, start, end))
+      s = 0 if start is None else start
+      e = total if end is None else end + 1
+      file_obj.write(payload[s:e])
+
+    def fake_download_as_bytes(self_blob, start=None, end=None, **kw):
+      with calls_lock:
+        calls.append((self_blob, self_blob.generation, start, end))
+      s = 0 if start is None else start
+      e = total if end is None else end + 1
+      return payload[s:e]
+
+    sem = gcsio._get_parallel_read_semaphore()
+    initial_permits = sem._value
+    with (mock.patch.object(
+        gcs_storage.Blob,
+        'download_to_file',
+        autospec=True,
+        side_effect=fake_download_to_file),
+          mock.patch.object(
+              gcs_storage.Blob,
+              'download_as_bytes',
+              autospec=True,
+              side_effect=fake_download_as_bytes)):
+      reader = gcsio.BeamBlobReader(blob, chunk_size=2 * 1024 * 1024)
+      out = reader.read(total)
+      self.assertEqual(len(out), total)
+      self.assertEqual(out, payload)
+      # 28 MiB // 6 MiB == 4 slices (capped at 4), all pinned to generation 42, distinct blobs.
+      self.assertEqual(len(calls), 4)
+      self.assertEqual({g for _, g, _, _ in calls}, {42})
+      self.assertEqual(len({id(b) for b, _, _, _ in calls}), 4)
+      ranges = sorted((s, e) for _, _, s, e in calls)
+      self.assertEqual(ranges[0][0], 0)
+      self.assertEqual(ranges[-1][1], total - 1)
+      for idx in range(len(ranges) - 1):
+        self.assertEqual(ranges[idx][1] + 1, ranges[idx + 1][0])
+      self.assertEqual(sem._value, initial_permits)
+
+      # Unpinned generation falls back to single-stream download.
+      calls.clear()
+      unpinned = gcs_storage.Blob('obj.parquet', bucket)
+      unpinned._properties['size'] = str(total)
+      reader2 = gcsio.BeamBlobReader(unpinned, chunk_size=2 * 1024 * 1024)
+      self.assertEqual(reader2.read(total), payload)
+      self.assertEqual(len(calls), 1)
+
+      # Unknown blob.size falls back to single-stream download.
+      calls.clear()
+      nosize = gcs_storage.Blob('obj.parquet', bucket, generation=42)
+      reader3 = gcsio.BeamBlobReader(nosize, chunk_size=2 * 1024 * 1024)
+      self.assertEqual(reader3.read(total), payload)
+      self.assertEqual(len(calls), 1)
+
+    # Error in a worker slice propagates and releases all semaphore permits.
+    def failing_download(self_blob, file_obj, start=None, end=None, **kw):
+      if start and start > 0:
+        raise RuntimeError('boom')
+      file_obj.write(payload[0:(end + 1)])
+
+    def failing_bytes(self_blob, start=None, end=None, **kw):
+      if start and start > 0:
+        raise RuntimeError('boom')
+      return payload[0:(end + 1)]
+
+    with (mock.patch.object(
+        gcs_storage.Blob,
+        'download_to_file',
+        autospec=True,
+        side_effect=failing_download),
+          mock.patch.object(
+              gcs_storage.Blob,
+              'download_as_bytes',
+              autospec=True,
+              side_effect=failing_bytes)):
+      reader4 = gcsio.BeamBlobReader(blob, chunk_size=2 * 1024 * 1024)
+      with self.assertRaises(RuntimeError):
+        reader4.read(total)
+    self.assertEqual(sem._value, initial_permits)
+
+  def test_zero_copy_sliding_buffer(self):
+    buf = gcsio._ZeroCopySlidingBuffer()
+    self.assertEqual(len(buf), 0)
+    self.assertEqual(buf.tell(), 0)
+    self.assertEqual(buf.read(16), b'')
+
+    # Single-chunk bytes write + full read is always zero-copy and supports rewind on retry.
+    chunk = b'abcdefgh'
+    self.assertEqual(buf.write(chunk), 8)
+    self.assertEqual(len(buf), 8)
+    out = buf.read(8)
+    self.assertIs(out, chunk)
+    self.assertEqual(buf.tell(), 8)
+    buf.seek(0)
+    self.assertEqual(buf.tell(), 0)
+    self.assertIs(buf.read(8), chunk)
+    with self.assertRaises(ValueError):
+      buf.seek(10)
+    buf.flush()
+    self.assertEqual(len(buf), 0)
+    self.assertEqual(buf.tell(), 8)
+    with self.assertRaises(ValueError):
+      buf.seek(0)
+
+    # Partial read + flush preserves unread tail.
+    buf.write(b'0123456789')
+    self.assertEqual(buf.read(4), b'0123')
+    self.assertEqual(buf.tell(), 12)
+    buf.flush()
+    self.assertEqual(len(buf), 6)
+    self.assertEqual(buf.read(10), b'456789')
+    self.assertEqual(buf.tell(), 18)
+    buf.flush()
+
+    # Multiple writes before flush fall back cleanly to BytesIO.
+    buf.write(b'foo')
+    buf.write(b'barbaz')
+    self.assertEqual(len(buf), 9)
+    self.assertEqual(buf.read(5), b'fooba')
+    buf.seek(18)
+    self.assertEqual(buf.read(9), b'foobarbaz')
+    buf.flush()
+    self.assertEqual(len(buf), 0)
+    buf.close()
+    self.assertTrue(buf.closed)
+    with self.assertRaises(ValueError):
+      buf.write(b'x')
+
+    # When _CRC32C_ACCEPTS_BYTEARRAY is False (older google-crc32c), bytearray
+    # is materialized to immutable bytes on read() and cached for retries.
+    with mock.patch.object(gcsio, '_CRC32C_ACCEPTS_BYTEARRAY', False):
+      buf2 = gcsio._ZeroCopySlidingBuffer()
+      ba = bytearray(b'12345678')
+      buf2.write(ba)
+      r1 = buf2.read(8)
+      self.assertIs(type(r1), bytes)
+      self.assertEqual(r1, b'12345678')
+      buf2.seek(0)
+      self.assertIs(buf2.read(8), r1)
+
+
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
   unittest.main()

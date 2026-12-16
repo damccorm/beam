@@ -169,7 +169,7 @@ class CompressedFile(object):
 
     if self.readable():
       self._read_size = read_size
-      self._read_buffer = io.BytesIO()
+      self._read_buffer = b''
       self._read_position = 0
       self._read_eof = False
 
@@ -178,9 +178,12 @@ class CompressedFile(object):
       self._decompressor = None
 
     if self.writeable():
+      self._write_buffer = bytearray()
+      self._write_buffer_size = 256 * 1024
       self._initialize_compressor()
     else:
       self._compressor = None
+      self._write_buffer = None
 
   def _initialize_decompressor(self):
     if self._compression_type == CompressionTypes.BZIP2:
@@ -223,11 +226,31 @@ class CompressedFile(object):
     mode = self._file.mode
     return 'w' in mode or 'a' in mode
 
+  def _flush_write_buffer(self) -> None:
+    if self._write_buffer:
+      assert self._compressor
+      compressed = self._compressor.compress(self._write_buffer)
+      self._write_buffer.clear()
+      if compressed:
+        self._file.write(compressed)
+
   def write(self, data: bytes) -> None:
     """Write data to file."""
     if not self._compressor:
       raise ValueError('compressor not initialized')
-    self._uncompressed_position += len(data)
+    n = len(data)
+    self._uncompressed_position += n
+    buf = self._write_buffer
+    if buf is not None and n < self._write_buffer_size:
+      buf += data
+      if len(buf) >= self._write_buffer_size:
+        compressed = self._compressor.compress(buf)
+        buf.clear()
+        if compressed:
+          self._file.write(compressed)
+      return
+    if buf:
+      self._flush_write_buffer()
     compressed = self._compressor.compress(data)
     if compressed:
       self._file.write(compressed)
@@ -235,21 +258,19 @@ class CompressedFile(object):
   def _fetch_to_internal_buffer(self, num_bytes: Optional[int]) -> None:
     """Fetch num_bytes, or all remaining bytes for None or a negative value."""
     read_all = num_bytes is None or num_bytes < 0
-    if (not self._read_eof and self._read_position > 0 and
-        (read_all or
-         (self._read_buffer.tell() - self._read_position) < num_bytes)):
-      # There aren't enough number of bytes to accommodate a read, so we
-      # prepare for a possibly large read by clearing up all internal buffers
-      # but without dropping any previous held data.
-      self._read_buffer.seek(self._read_position)
-      data = self._read_buffer.read()
-      self._clear_read_buffer()
-      self._read_buffer.write(data)
+    avail = len(self._read_buffer) - self._read_position
+    if self._read_eof or (not read_all and avail >= num_bytes):
+      return
+
+    chunks = []
+    if avail > 0:
+      chunks.append(
+          self._read_buffer[self._read_position:]
+          if self._read_position else self._read_buffer)
+    total_avail = avail
 
     assert self._decompressor
-    while not self._read_eof and (read_all or
-                                  (self._read_buffer.tell() -
-                                   self._read_position) < num_bytes):
+    while not self._read_eof and (read_all or total_avail < num_bytes):
       # Continue reading from the underlying file object until enough bytes are
       # available, or EOF is reached.
       if not self._decompressor.unused_data:
@@ -266,7 +287,9 @@ class CompressedFile(object):
           self._initialize_decompressor()
         decompressed = self._decompressor.decompress(buf)
         del buf  # Free up some possibly large and no-longer-needed memory.
-        self._read_buffer.write(decompressed)
+        if decompressed:
+          chunks.append(decompressed)
+          total_avail += len(decompressed)
       else:
         # EOF of current stream reached.
         if (self._compression_type == CompressionTypes.BZIP2 or
@@ -279,20 +302,22 @@ class CompressedFile(object):
           # Deflate, Gzip and bzip2 formats do not require flushing
           # remaining data in the decompressor into the read buffer when
           # fully decompressing files.
-          self._read_buffer.write(self._decompressor.flush())
+          flushed = self._decompressor.flush()
+          if flushed:
+            chunks.append(flushed)
+            total_avail += len(flushed)
 
         # Record that we have hit the end of file, so we won't unnecessarily
         # repeat the completeness verification step above.
         self._read_eof = True
 
-  def _read_from_internal_buffer(self, read_fn):
-    """Read from the internal buffer by using the supplied read_fn."""
-    self._read_buffer.seek(self._read_position)
-    result = read_fn()
-    self._read_position += len(result)
-    self._uncompressed_position += len(result)
-    self._read_buffer.seek(0, os.SEEK_END)  # Allow future writes.
-    return result
+    if len(chunks) == 1:
+      self._read_buffer = chunks[0]
+    elif chunks:
+      self._read_buffer = b''.join(chunks)
+    else:
+      self._read_buffer = b''
+    self._read_position = 0
 
   def read(self, num_bytes: Optional[int] = None) -> bytes:
     """Read up to num_bytes, or all remaining bytes if omitted or negative."""
@@ -300,37 +325,69 @@ class CompressedFile(object):
       raise ValueError('decompressor not initialized')
 
     self._fetch_to_internal_buffer(num_bytes)
-    return self._read_from_internal_buffer(
-        lambda: self._read_buffer.read(num_bytes))
+    pos = self._read_position
+    buf = self._read_buffer
+    if num_bytes is None or num_bytes < 0:
+      result = buf[pos:] if pos else buf
+      self._read_position = len(buf)
+    else:
+      end = pos + num_bytes
+      result = buf[pos:end]
+      self._read_position = pos + len(result)
+    self._uncompressed_position += len(result)
+    return result
 
   def readline(self) -> bytes:
     """Equivalent to standard file.readline(). Same return conventions apply."""
     if not self._decompressor:
       raise ValueError('decompressor not initialized')
 
-    bytes_io = io.BytesIO()
-    while True:
-      # Ensure that the internal buffer has at least half the read_size. Going
-      # with half the _read_size (as opposed to a full _read_size) to ensure
-      # that actual fetches are more evenly spread out, as opposed to having 2
-      # consecutive reads at the beginning of a read.
-      self._fetch_to_internal_buffer(self._read_size // 2)
-      line = self._read_from_internal_buffer(
-          lambda: self._read_buffer.readline())
-      bytes_io.write(line)
-      if line.endswith(b'\n') or not line:
-        break  # Newline or EOF reached.
+    buf = self._read_buffer
+    pos = self._read_position
+    nl = buf.find(b'\n', pos)
+    if nl != -1:
+      end = nl + 1
+      line = buf[pos:end]
+      self._read_position = end
+      self._uncompressed_position += len(line)
+      return line
 
-    return bytes_io.getvalue()
+    parts = []
+    while True:
+      self._fetch_to_internal_buffer(self._read_size // 2)
+      buf = self._read_buffer
+      pos = self._read_position
+      if pos >= len(buf):
+        break
+      nl = buf.find(b'\n', pos)
+      if nl != -1:
+        end = nl + 1
+        chunk = buf[pos:end]
+        self._read_position = end
+        self._uncompressed_position += len(chunk)
+        if not parts:
+          return chunk
+        parts.append(chunk)
+        return b''.join(parts)
+      chunk = buf[pos:] if pos else buf
+      self._read_position = len(buf)
+      self._uncompressed_position += len(chunk)
+      parts.append(chunk)
+      if self._read_eof:
+        break
+
+    return b''.join(parts) if parts else b''
 
   def closed(self) -> bool:
     return not self._file or self._file.closed
 
   def close(self) -> None:
     if self.readable():
-      self._read_buffer.close()
+      self._read_buffer = b''
+      self._read_position = 0
 
     if self.writeable():
+      self._flush_write_buffer()
       assert self._compressor
       self._file.write(self._compressor.flush())
 
@@ -342,6 +399,7 @@ class CompressedFile(object):
     Only close() finishes the stream, so more data can be written after a flush.
     """
     if self.writeable():
+      self._flush_write_buffer()
       assert self._compressor
       if self._compression_type in (CompressionTypes.GZIP,
                                     CompressionTypes.DEFLATE):
@@ -362,8 +420,7 @@ class CompressedFile(object):
     """Clears the read buffer by removing all the contents and
     resetting _read_position to 0"""
     self._read_position = 0
-    self._read_buffer.seek(0)
-    self._read_buffer.truncate(0)
+    self._read_buffer = b''
 
   def _rewind_file(self) -> None:
     """Seeks to the beginning of the input file. Input file's EOF marker

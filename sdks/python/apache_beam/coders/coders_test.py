@@ -297,6 +297,32 @@ class WindowedValueCoderTest(unittest.TestCase):
     self.assertEqual(coder.to_type_hint(), typehints.WindowedValue[int])  # type: ignore[misc]
 
 
+class CallbackCoderByteCountingTest(unittest.TestCase):
+  def test_fast_primitives_uses_fallback_size_estimator(self):
+    from apache_beam.coders import coder_impl
+    encode_calls = [0]
+
+    def _enc(v):
+      encode_calls[0] += 1
+      return b'x' * 10
+
+    fallback = coder_impl.CallbackCoderImpl(_enc, lambda b: b, lambda v: 1234)
+    fp = coder_impl.FastPrimitivesCoderImpl(fallback)
+
+    class _CustomObj:
+      pass
+
+    obj = _CustomObj()
+    size, observables = fp.get_estimated_size_and_observables(obj)
+    self.assertEqual(observables, [])
+    self.assertEqual(size, 1 + 1234)  # 1-byte UNKNOWN_TYPE tag + estimated size
+    self.assertEqual(encode_calls[0], 0)
+    # Nested inside a list should include varint length prefix of 1234 (2 bytes).
+    nested_size, _ = fp.get_estimated_size_and_observables([obj])
+    self.assertEqual(nested_size, 1 + 1 + 1 + 2 + 1234)
+    self.assertEqual(encode_calls[0], 0)
+
+
 if __name__ == '__main__':
   logging.getLogger().setLevel(logging.INFO)
   unittest.main()

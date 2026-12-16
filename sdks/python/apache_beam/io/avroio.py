@@ -43,6 +43,7 @@ that can be used to write a given ``PCollection`` of Python objects to an
 Avro file.
 """
 # pytype: skip-file
+import io
 import os
 from functools import partial
 from typing import Any
@@ -64,6 +65,13 @@ from apache_beam.io.iobase import Read
 from apache_beam.portability.api import schema_pb2
 from apache_beam.transforms import PTransform
 from apache_beam.typehints import schemas
+
+try:
+  from apache_beam.io import _avro_fast
+except ImportError:
+  _avro_fast = None
+
+_WHOLE_FILE_BUFFER_MAX_BYTES = 64 * 1024 * 1024
 
 __all__ = [
     'ReadFromAvro',
@@ -287,25 +295,24 @@ class ReadAllFromAvroContinuously(ReadAllFromAvro):
 class _AvroUtils(object):
   @staticmethod
   def advance_file_past_next_sync_marker(f, sync_marker):
-    buf_size = 10000
+    buf_size = 65536
+    sync_len = len(sync_marker)
+    overlap_len = sync_len - 1
+    prev_tail = b''
 
-    data = f.read(buf_size)
-    while data:
+    chunk = f.read(buf_size)
+    while chunk:
+      data = (prev_tail + chunk) if prev_tail else chunk
       pos = data.find(sync_marker)
       if pos >= 0:
-        # Adjusting the current position to the ending position of the sync
-        # marker.
-        backtrack = len(data) - pos - len(sync_marker)
-        f.seek(-1 * backtrack, os.SEEK_CUR)
+        # Adjust the current position to the ending position of the sync marker.
+        backtrack = len(data) - pos - sync_len
+        if backtrack:
+          f.seek(-backtrack, os.SEEK_CUR)
         return True
-      else:
-        if f.tell() >= len(sync_marker):
-          # Backtracking in case we partially read the sync marker during the
-          # previous read. We only have to backtrack if there are at least
-          # len(sync_marker) bytes before current position. We only have to
-          # backtrack (len(sync_marker) - 1) bytes.
-          f.seek(-1 * (len(sync_marker) - 1), os.SEEK_CUR)
-        data = f.read(buf_size)
+      if overlap_len > 0:
+        prev_tail = data[-overlap_len:] if len(data) >= overlap_len else data
+      chunk = f.read(buf_size)
 
 
 class _FastAvroSource(filebasedsource.FileBasedSource):
@@ -339,21 +346,83 @@ class _FastAvroSource(filebasedsource.FileBasedSource):
       start_offset = 0
 
     with self.open_file(file_name) as f:
-      blocks = block_reader(f)
+      source = f
+      raw_bytes = None
+      if start_offset == 0:
+        stop_offset = range_tracker.stop_position()
+        try:
+          file_size = f.seek(0, io.SEEK_END)
+          if file_size is None:
+            file_size = f.tell()
+          f.seek(0)
+        except (OSError, AttributeError, io.UnsupportedOperation):
+          file_size = -1
+        if (isinstance(file_size, int) and
+            0 < file_size <= _WHOLE_FILE_BUFFER_MAX_BYTES and
+            (stop_offset is None or stop_offset >= file_size)):
+          # Fetch small/medium full Avro files in a single sequential read so
+          # fastavro's block_reader avoids millions of 1-byte varint read() and
+          # closed-property calls on remote file wrappers (e.g. BeamBlobReader).
+          raw = f.read(file_size)
+          if len(raw) == file_size:
+            raw_bytes = raw
+            source = io.BytesIO(raw)
+          else:
+            f.seek(0)
+      blocks = block_reader(source)
       sync_marker = blocks._header['sync']
+      header_end = source.tell()
 
-      # We have to start at current position if previous bundle ended at the
-      # end of a sync marker.
-      start_offset = max(0, start_offset - len(sync_marker))
-      f.seek(start_offset)
-      _AvroUtils.advance_file_past_next_sync_marker(f, sync_marker)
+      fast_spec = None
+      if _avro_fast is not None and blocks.writer_schema is not None:
+        try:
+          fast_spec = _avro_fast.compile_schema(
+              fastavro.parse_schema(blocks.writer_schema))
+        except Exception:
+          fast_spec = None
 
-      next_block_start = f.tell()
+      # block_reader(f) already leaves f positioned right after the header sync
+      # marker (at the start of block 0). Avoid seeking back to 0 and re-reading
+      # the header when this bundle starts at or before header_end.
+      if start_offset > header_end:
+        # We have to start at current position if previous bundle ended at the
+        # end of a sync marker.
+        seek_offset = start_offset - len(sync_marker)
+        if seek_offset > header_end:
+          f.seek(seek_offset)
+        _AvroUtils.advance_file_past_next_sync_marker(f, sync_marker)
 
-      while range_tracker.try_claim(next_block_start):
-        block = next(blocks)
-        next_block_start = block.offset + block.size
-        yield from block
+      next_block_start = source.tell()
+
+      if (fast_spec is not None and raw_bytes is not None and
+          isinstance(raw_bytes, bytes) and
+          (blocks.codec == 'null' or
+           (blocks.codec == 'deflate' and _avro_fast.HAS_ZLIB_DEFLATE))):
+        fast_reader = _avro_fast.FastAvroBufferBlockReader(
+            raw_bytes, sync_marker, blocks.codec, fast_spec)
+        raw_len = len(raw_bytes)
+        read_next_block = fast_reader.read_next_block
+        while range_tracker.try_claim(next_block_start):
+          if next_block_start >= raw_len:
+            break
+          records, next_block_start = read_next_block(next_block_start)
+          yield from records
+      elif fast_spec is not None:
+        decode_records = _avro_fast.decode_records
+        while range_tracker.try_claim(next_block_start):
+          block = next(blocks)
+          next_block_start = block.offset + block.size
+          bytes_io = getattr(block, 'bytes_', None)
+          if bytes_io is not None and bytes_io.tell() == 0:
+            yield from decode_records(
+                bytes_io.getbuffer(), fast_spec, block.num_records)
+          else:
+            yield from block
+      else:
+        while range_tracker.try_claim(next_block_start):
+          block = next(blocks)
+          next_block_start = block.offset + block.size
+          yield from block
 
 
 _create_avro_source = _FastAvroSource
@@ -539,10 +608,47 @@ class _FastAvroSink(_BaseAvroSink):
         mime_type,
         triggering_frequency)
     self.file_handle = None
+    self._parsed_schema = None
+    self._fast_spec = None
+
+  DEFAULT_SYNC_INTERVAL = 256 * 1024
+  # Match zlib's 32 KiB sliding window for deflate: larger blocks (64-256 KiB)
+  # search full 128-deep hash chains and spill L2 cache at level 6, while 32 KiB
+  # stays 2x larger than fastavro's 16000-byte default (smaller output files).
+  DEFLATE_SYNC_INTERVAL = 32 * 1024
+
+  def __getstate__(self):
+    state = self.__dict__.copy()
+    state['_fast_spec'] = None
+    return state
 
   def open(self, temp_path):
     self.file_handle = super().open(temp_path)
-    return Writer(self.file_handle, self._schema, self._codec)
+    if self._parsed_schema is None:
+      self._parsed_schema = fastavro.parse_schema(self._schema)
+    sync_interval = (
+        self.DEFLATE_SYNC_INTERVAL
+        if self._codec == 'deflate' else self.DEFAULT_SYNC_INTERVAL)
+    if (self._fast_spec is None and _avro_fast is not None and
+        self._codec in ('null', 'deflate')):
+      self._fast_spec = _avro_fast.compile_schema(self._parsed_schema)
+    if self._fast_spec is not None:
+      return _avro_fast.FastAvroBlockWriter(
+          self.file_handle,
+          self._parsed_schema,
+          self._fast_spec,
+          codec=self._codec,
+          sync_interval=sync_interval)
+    return Writer(
+        self.file_handle,
+        self._parsed_schema,
+        self._codec,
+        sync_interval=sync_interval)
+
+  def _direct_record_writer(self, writer):
+    if type(self).write_record is _FastAvroSink.write_record:
+      return writer.write
+    return None
 
   def write_record(self, writer, value):
     writer.write(value)

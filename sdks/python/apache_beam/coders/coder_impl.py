@@ -274,6 +274,10 @@ class CallbackCoderImpl(CoderImpl):
 
   def encode_to_stream(self, value, stream, nested):
     # type: (Any, create_OutputStream, bool) -> None
+    if isinstance(stream, ByteCountingOutputStream):
+      bc = stream  # type: Any
+      bc.add_byte_count(self._size_estimator(value), nested)
+      return
     return stream.write(self._encoder(value), nested)
 
   def decode_from_stream(self, stream, nested):

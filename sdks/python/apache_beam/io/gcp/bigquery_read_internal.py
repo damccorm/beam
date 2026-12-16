@@ -113,7 +113,7 @@ class _PassThroughThenCleanup(PTransform):
   def expand(self, input):
     class PassThrough(beam.DoFn):
       def process(self, element):
-        yield element
+        return (element, )
 
     class RemoveExtractedFiles(beam.DoFn):
       def process(self, unused_element, unused_signal, gcs_locations):
@@ -152,7 +152,7 @@ class _PassThroughThenCleanupTempDatasets(PTransform):
 
     class PassThrough(beam.DoFn):
       def process(self, element):
-        yield element
+        return (element, )
 
     class CleanUpProjects(beam.DoFn):
       def process(self, unused_element, unused_signal, pipeline_details):
@@ -421,6 +421,7 @@ class _BigQueryReadSplit(beam.transforms.DoFn):
 
 
 FieldSchema = collections.namedtuple('FieldSchema', 'fields mode name type')
+_MISSING = object()
 
 
 class _JsonToDictCoder(coders.Coder):
@@ -435,6 +436,33 @@ class _JsonToDictCoder(coders.Coder):
         'NUMERIC': self._to_decimal,
         'BYTES': self._to_bytes,
     }
+    self._compiled_fields = self._compile_fields(self.fields)
+
+  def _compile_fields(self, schema_fields):
+    compiled = []
+    converters = self._converters
+    for field in schema_fields:
+      is_repeated = field.mode == 'REPEATED'
+      if field.fields:
+        compiled.append((
+            field.name,
+            is_repeated,
+            None,
+            self._compile_fields(field.fields),
+        ))
+      else:
+        compiled.append((
+            field.name,
+            is_repeated,
+            converters.get(field.type),
+            None,
+        ))
+    return tuple(compiled)
+
+  def __setstate__(self, state):
+    self.__dict__.update(state)
+    if not hasattr(self, '_compiled_fields'):
+      self._compiled_fields = self._compile_fields(self.fields)
 
   @staticmethod
   def _to_decimal(value):
@@ -460,15 +488,34 @@ class _JsonToDictCoder(coders.Coder):
     ]
 
   def decode(self, value):
-    value = json.loads(value.decode('utf-8'))
-    return self._decode_row(value, self.fields)
+    if bigquery_tools._HAS_ORJSON:
+      row = bigquery_tools.fast_json_loads(value)
+    else:
+      row = json.loads(value.decode('utf-8'))
+    return self._decode_compiled_row(row, self._compiled_fields)
+
+  def _decode_compiled_row(self, row: dict[str, Any], compiled_fields):
+    for name, is_repeated, conv, sub_fields in compiled_fields:
+      val = row.get(name, _MISSING)
+      if val is _MISSING:
+        row[name] = None
+        continue
+      if sub_fields is not None:
+        if is_repeated:
+          for i, elem in enumerate(val):
+            val[i] = self._decode_compiled_row(elem, sub_fields)
+        else:
+          row[name] = self._decode_compiled_row(val, sub_fields)
+      elif conv is not None:
+        if is_repeated:
+          row[name] = [conv(elem) for elem in val]
+        else:
+          row[name] = conv(val)
+    return row
 
   def _decode_row(self, row: dict[str, Any], schema_fields: list[FieldSchema]):
     for field in schema_fields:
       if field.name not in row:
-        # The field exists in the schema, but it doesn't exist in this row.
-        # It probably means its value was null, as the extract to JSON job
-        # doesn't preserve null fields
         row[field.name] = None
         continue
 
@@ -481,11 +528,8 @@ class _JsonToDictCoder(coders.Coder):
 
   def _decode_data(self, obj: Any, field: FieldSchema):
     if not field.fields:
-      try:
-        return self._converters[field.type](obj)
-      except KeyError:
-        # No need to do any conversion
-        return obj
+      conv = self._converters.get(field.type)
+      return conv(obj) if conv is not None else obj
     return self._decode_row(obj, field.fields)
 
   def is_deterministic(self):

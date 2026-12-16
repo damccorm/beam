@@ -33,6 +33,7 @@ import decimal
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -91,9 +92,11 @@ except ImportError:
 try:
   from orjson import dumps as fast_json_dumps
   from orjson import loads as fast_json_loads
+  _HAS_ORJSON = True
 except ImportError:
   fast_json_dumps = json.dumps
   fast_json_loads = json.loads
+  _HAS_ORJSON = False
 
 # pylint: enable=wrong-import-order, wrong-import-position
 
@@ -241,6 +244,85 @@ class ExportCompression(object):
   DEFLATE = 'DEFLATE'
   SNAPPY = 'SNAPPY'
   NONE = 'NONE'
+
+
+_JSON_DIRECT_TYPES = (str, int, bool, type(None))
+_ISFINITE = math.isfinite
+
+
+def _is_json_native(val):
+  t = type(val)
+  if t in _JSON_DIRECT_TYPES:
+    return True
+  if t is float:
+    return _ISFINITE(val)
+  if t is dict:
+    for k, v in val.items():
+      if type(k) is not str:
+        return False
+      vt = type(v)
+      if vt in _JSON_DIRECT_TYPES:
+        continue
+      if vt is float:
+        if not _ISFINITE(v):
+          return False
+        continue
+      if not _is_json_native(v):
+        return False
+    return True
+  if t is list:
+    for item in val:
+      it = type(item)
+      if it in _JSON_DIRECT_TYPES:
+        continue
+      if it is float:
+        if not _ISFINITE(item):
+          return False
+        continue
+      if not _is_json_native(item):
+        return False
+    return True
+  return False
+
+
+def _sanitize_bq_json_value(val):
+  """Converts non-JSON-native values (bytes, Decimal, datetime/date/time,
+  non-finite floats) using ``default_encoder`` semantics while returning
+  already-JSON-native dicts/lists untouched with zero allocations."""
+  t = type(val)
+  if t in _JSON_DIRECT_TYPES:
+    return val
+  if t is float:
+    return val if _ISFINITE(val) else None
+  if t is dict:
+    if _is_json_native(val):
+      return val
+    return {
+        (k if type(k) is str else str(k)): _sanitize_bq_json_value(v)
+        for k, v in val.items()
+    }
+  if t is list:
+    if _is_json_native(val):
+      return val
+    return [_sanitize_bq_json_value(item) for item in val]
+  if t is tuple:
+    return [_sanitize_bq_json_value(item) for item in val]
+  if t is bytes:
+    return val.decode('utf-8')
+  if t is decimal.Decimal:
+    return str(val)
+  if isinstance(val, datetime.datetime):
+    return val.isoformat()
+  if isinstance(val, (datetime.date, datetime.time)):
+    return str(val)
+  if isinstance(val, dict):
+    return {
+        (k if type(k) is str else str(k)): _sanitize_bq_json_value(v)
+        for k, v in val.items()
+    }
+  if isinstance(val, (list, tuple)):
+    return [_sanitize_bq_json_value(item) for item in val]
+  return default_encoder(val)
 
 
 def default_encoder(obj):
@@ -600,6 +682,7 @@ class BigQueryWrapper(object):
     self._gcp_bq_client = gcp_client or client
 
     self._unique_row_id = 0
+    self._insert_all_metrics_cache = {}
     # For testing scenarios where we pass in a client we do not want a
     # randomized prefix for row IDs.
     self._row_id_prefix = '' if (client or gcp_client) else uuid.uuid4()
@@ -916,12 +999,14 @@ class BigQueryWrapper(object):
 
     return self._start_job(request)
 
-  def wait_for_bq_job(self, job_reference, sleep_duration_sec=5, max_retries=0):
+  def wait_for_bq_job(
+      self, job_reference, sleep_duration_sec=None, max_retries=0):
     """Poll job until it is DONE.
 
     Args:
       job_reference: bigquery.JobReference instance.
       sleep_duration_sec: Specifies the delay in seconds between retries.
+        If None, uses exponential backoff from 1s up to 10s.
       max_retries: The total number of times to retry. If equals to 0,
         the function waits forever.
 
@@ -942,7 +1027,11 @@ class BigQueryWrapper(object):
       elif job.status.state == 'DONE':
         return True
       else:
-        time.sleep(sleep_duration_sec)
+        if sleep_duration_sec is None:
+          delay = min(10.0, 1.0 * (1.5**min(retry - 1, 6)))
+        else:
+          delay = sleep_duration_sec
+        time.sleep(delay)
         if max_retries != 0 and retry >= max_retries:
           raise RuntimeError('The maximum number of retries has been reached')
 
@@ -984,24 +1073,31 @@ class BigQueryWrapper(object):
     # The rows argument is a list of
     # bigquery.TableDataInsertAllRequest.RowsValueListEntry instances as
     # required by the InsertAll() method.
-    resource = resource_identifiers.BigQueryTable(
-        project_id, dataset_id, table_id)
+    metric_key = (project_id, dataset_id, table_id)
+    metrics_cache = getattr(self, '_insert_all_metrics_cache', None)
+    service_call_metric = (
+        metrics_cache.get(metric_key) if metrics_cache is not None else None)
+    if service_call_metric is None:
+      resource = resource_identifiers.BigQueryTable(
+          project_id, dataset_id, table_id)
 
-    labels = {
-        # TODO(ajamato): Add Ptransform label.
-        monitoring_infos.SERVICE_LABEL: 'BigQuery',
-        # Refer to any method which writes elements to BigQuery in batches
-        # as "BigQueryBatchWrite". I.e. storage API's insertAll, or future
-        # APIs introduced.
-        monitoring_infos.METHOD_LABEL: 'BigQueryBatchWrite',
-        monitoring_infos.RESOURCE_LABEL: resource,
-        monitoring_infos.BIGQUERY_PROJECT_ID_LABEL: project_id,
-        monitoring_infos.BIGQUERY_DATASET_LABEL: dataset_id,
-        monitoring_infos.BIGQUERY_TABLE_LABEL: table_id,
-    }
-    service_call_metric = ServiceCallMetric(
-        request_count_urn=monitoring_infos.API_REQUEST_COUNT_URN,
-        base_labels=labels)
+      labels = {
+          # TODO(ajamato): Add Ptransform label.
+          monitoring_infos.SERVICE_LABEL: 'BigQuery',
+          # Refer to any method which writes elements to BigQuery in batches
+          # as "BigQueryBatchWrite". I.e. storage API's insertAll, or future
+          # APIs introduced.
+          monitoring_infos.METHOD_LABEL: 'BigQueryBatchWrite',
+          monitoring_infos.RESOURCE_LABEL: resource,
+          monitoring_infos.BIGQUERY_PROJECT_ID_LABEL: project_id,
+          monitoring_infos.BIGQUERY_DATASET_LABEL: dataset_id,
+          monitoring_infos.BIGQUERY_TABLE_LABEL: table_id,
+      }
+      service_call_metric = ServiceCallMetric(
+          request_count_urn=monitoring_infos.API_REQUEST_COUNT_URN,
+          base_labels=labels)
+      if metrics_cache is not None and len(metrics_cache) < 1024:
+        metrics_cache[metric_key] = service_call_metric
 
     started_millis = int(time.time() * 1000)
     try:
@@ -1566,14 +1662,9 @@ class BigQueryWrapper(object):
     # BigQuery will do a best-effort if unique IDs are provided. This situation
     # can happen during retries on failures.
     # TODO(silviuc): Must add support to writing TableRow's instead of dicts.
-    insert_ids = [
-        str(self.unique_row_id) if not insert_ids else insert_ids[i]
-        for i, _ in enumerate(rows)
-    ]
-    rows = [
-        fast_json_loads(fast_json_dumps(r, default=default_encoder))
-        for r in rows
-    ]
+    if not insert_ids:
+      insert_ids = [str(self.unique_row_id) for _ in rows]
+    rows = [_sanitize_bq_json_value(r) for r in rows]
 
     result, errors = self._insert_all_rows(
         project_id, dataset_id, table_id, rows, insert_ids,
@@ -1719,10 +1810,32 @@ class BigQueryWrapper(object):
     client_options = get_bigquery_client_options(pipeline_options) or {}
     if quota_project_id:
       client_options['quota_project_id'] = quota_project_id
-    return gcp_bigquery.Client(
+    client = gcp_bigquery.Client(
         client_options=client_options or None,
         client_info=ClientInfo(
             user_agent="apache-beam-%s" % apache_beam.__version__))
+    # Avoid per-request os.path.exists('~/.netrc') and env proxy scanning inside
+    # requests.Session.prepare_request when no proxy/CA/netrc overrides exist,
+    # and widen the urllib3 connection pool for concurrent insertAll flushes.
+    try:
+      http_session = getattr(client, '_http', None)
+      if http_session is not None:
+        _env_keys = (
+            'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+            'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+            'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE', 'NETRC')
+        if (not any(os.environ.get(k) for k in _env_keys) and
+            not os.path.exists(os.path.expanduser('~/.netrc')) and
+            not os.path.exists(os.path.expanduser('~/_netrc'))):
+          http_session.trust_env = False
+        import requests.adapters
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=32, pool_maxsize=32)
+        http_session.mount('https://', adapter)
+        http_session.mount('http://', adapter)
+    except Exception:
+      pass
+    return client
 
 
 class RowAsDictJsonCoder(coders.Coder):
@@ -1753,11 +1866,41 @@ class RowAsDictJsonCoder(coders.Coder):
     return Any
 
 
+def _has_nonfinite_float(obj):
+  """Fast check for NaN/Inf floats so orjson preserves allow_nan=False."""
+  t = type(obj)
+  if t is float:
+    return not _ISFINITE(obj)
+  if t is dict:
+    for v in obj.values():
+      vt = type(v)
+      if vt is float:
+        if not _ISFINITE(v):
+          return True
+      elif vt is dict or vt is list or vt is tuple:
+        if _has_nonfinite_float(v):
+          return True
+    return False
+  if t is list or t is tuple:
+    for item in obj:
+      it = type(item)
+      if it is float:
+        if not _ISFINITE(item):
+          return True
+      elif it is dict or it is list or it is tuple:
+        if _has_nonfinite_float(item):
+          return True
+    return False
+  return False
+
+
 class JsonRowWriter(io.IOBase):
   """
   A writer which provides an IOBase-like interface for writing table rows
   (represented as dicts) as newline-delimited JSON strings.
   """
+  _BUFFER_FLUSH_BYTES = 262144  # 256 KiB
+
   def __init__(self, file_handle):
     """Initialize an JsonRowWriter.
 
@@ -1769,28 +1912,53 @@ class JsonRowWriter(io.IOBase):
 
     self._file_handle = file_handle
     self._coder = RowAsDictJsonCoder()
+    self._buf = []
+    self._buf_bytes = 0
+    self._use_orjson = _HAS_ORJSON
+
+  def _flush_buffer(self):
+    if self._buf:
+      self._buf.append(b'')
+      self._file_handle.write(b'\n'.join(self._buf))
+      self._buf.clear()
+      self._buf_bytes = 0
 
   def close(self):
-    self._file_handle.close()
+    if not self._file_handle.closed:
+      self._flush_buffer()
+      self._file_handle.close()
 
   @property
   def closed(self):
     return self._file_handle.closed
 
   def flush(self):
+    self._flush_buffer()
     self._file_handle.flush()
 
   def read(self, size=-1):
     raise io.UnsupportedOperation("JsonRowWriter is not readable")
 
   def tell(self):
-    return self._file_handle.tell()
+    return self._file_handle.tell() + self._buf_bytes
 
   def writable(self):
     return self._file_handle.writable()
 
   def write(self, row):
-    return self._file_handle.write(self._coder.encode(row) + b'\n')
+    if self._use_orjson and type(self._coder) is RowAsDictJsonCoder:
+      if _has_nonfinite_float(row):
+        encoded = self._coder.encode(row)
+      else:
+        encoded = fast_json_dumps(row, default=default_encoder)
+    else:
+      encoded = self._coder.encode(row)
+    self._buf.append(encoded)
+    written = len(encoded) + 1
+    self._buf_bytes += written
+    if self._buf_bytes >= self._BUFFER_FLUSH_BYTES:
+      self._flush_buffer()
+    return written
 
 
 class AvroRowWriter(io.IOBase):
@@ -1798,6 +1966,8 @@ class AvroRowWriter(io.IOBase):
   A writer which provides an IOBase-like interface for writing table rows
   (represented as dicts) as Avro records.
   """
+  DEFAULT_SYNC_INTERVAL = 256 * 1024
+
   def __init__(self, file_handle, schema):
     """Initialize an AvroRowWriter.
 
@@ -1811,7 +1981,30 @@ class AvroRowWriter(io.IOBase):
     self._file_handle = file_handle
     avro_schema = fastavro.parse_schema(
         get_avro_schema_from_table_schema(schema))
-    self._avro_writer = fastavro.write.Writer(self._file_handle, avro_schema)
+    fast_writer = None
+    try:
+      from apache_beam.io import _avro_fast
+      fast_spec = _avro_fast.compile_schema(avro_schema)
+      if fast_spec is not None:
+        fast_writer = _avro_fast.FastAvroBlockWriter(
+            self._file_handle,
+            avro_schema,
+            fast_spec,
+            codec='null',
+            sync_interval=self.DEFAULT_SYNC_INTERVAL)
+    except ImportError:
+      fast_writer = None
+    if fast_writer is not None:
+      self._avro_writer = fast_writer
+      self._has_fast_tell = True
+      self._has_avro_io = False
+    else:
+      self._avro_writer = fastavro.write.Writer(
+          self._file_handle,
+          avro_schema,
+          sync_interval=self.DEFAULT_SYNC_INTERVAL)
+      self._has_fast_tell = False
+      self._has_avro_io = hasattr(self._avro_writer, 'io')
 
   def close(self):
     if not self._file_handle.closed:
@@ -1836,7 +2029,9 @@ class AvroRowWriter(io.IOBase):
     # Include both bytes already flushed to the underlying stream and bytes
     # currently buffered in the fastavro Writer, avoiding a costly block flush
     # (and 16-byte sync marker) after every single row.
-    if hasattr(self._avro_writer, 'io'):
+    if self._has_fast_tell:
+      return self._avro_writer.tell()
+    if self._has_avro_io:
       return self._file_handle.tell() + self._avro_writer.io.tell()
     self._avro_writer.flush()
     return self._file_handle.tell()
@@ -1914,12 +2109,138 @@ class AppendDestinationsFn(DoFn):
   def _get_table_fn(destination):
     if callable(destination):
       return destination
+    elif isinstance(destination, value_provider.ValueProvider):
+      return lambda x, *side_inputs: destination.get()
     else:
-      return lambda x: AppendDestinationsFn._value_provider_or_static_val(
-          destination).get()
+      return lambda x, *side_inputs: destination
 
   def process(self, element, *side_inputs):
-    yield (self.destination(element, *side_inputs), element)
+    return [(self.destination(element, *side_inputs), element)]
+
+
+def compile_bq_dict_to_row_converter(schema, use_namedtuple=True):
+  """Pre-compiles a BigQuery TableSchema into a fast dict -> NamedTuple/Row
+  converter function, eliminating per-row schema parsing, .upper(), dict
+  mutation, and **kwargs unpacking in StorageWriteToBigQuery.ConvertToBeamRows.
+  """
+  if not isinstance(schema, (bigquery.TableSchema, bigquery.TableFieldSchema)):
+    schema = get_bq_tableschema(schema)
+
+  import keyword
+  field_specs = []
+  field_names = []
+  can_use_namedtuple = use_namedtuple
+  for field in schema.fields:
+    name = field.name
+    field_names.append(name)
+    if (not name.isidentifier() or name.startswith('_') or
+        keyword.iskeyword(name)):
+      can_use_namedtuple = False
+    mode = (field.mode or 'NULLABLE').upper()
+    ftype = field.type.upper()
+    is_required = (mode == 'REQUIRED')
+    is_repeated = (mode == 'REPEATED')
+    if ftype in ('RECORD', 'STRUCT'):
+      child_conv = compile_bq_dict_to_row_converter(
+          field, use_namedtuple=use_namedtuple)
+      field_specs.append((name, is_required, True, is_repeated, child_conv))
+    else:
+      field_specs.append((name, is_required, False, is_repeated, None))
+
+  field_specs_t = tuple(field_specs)
+  has_nested = any(spec[2] for spec in field_specs_t)
+
+  if can_use_namedtuple and field_names:
+    import collections
+    row_cls = collections.namedtuple('_BqStorageRow', field_names)
+    tuple_new = tuple.__new__
+
+    if len(field_names) <= 250:
+      # Code-generate a flat positional tuple_new(row_cls, (...)) converter
+      # (mirroring collections.namedtuple) to eliminate per-row loop, list
+      # allocation, append calls, and 5-tuple unpacking.
+      ns = {'_tuple_new': tuple_new, '_row_cls': row_cls}
+      params = ['row', '_tn=_tuple_new', '_cls=_row_cls']
+      body = []
+      if any(not spec[1] for spec in field_specs_t):
+        body.append('  _get = row.get')
+      elem_exprs = []
+      for i, (name, is_req, is_rec, is_rep, child_conv) in enumerate(
+          field_specs_t):
+        key = repr(name)
+        expr = f'row[{key}]' if is_req else f'_get({key})'
+        if is_rec:
+          cname = f'_c{i}'
+          ns[cname] = child_conv
+          params.append(f'{cname}={cname}')
+          vname = f'_v{i}'
+          body.append(f'  {vname} = {expr}')
+          if is_rep:
+            elem_exprs.append(
+                f'[{cname}(_r) for _r in {vname}] if {vname} else {vname}')
+          else:
+            elem_exprs.append(f'{cname}({vname}) if {vname} else {vname}')
+        else:
+          elem_exprs.append(expr)
+      tuple_lit = ', '.join(elem_exprs)
+      if len(elem_exprs) == 1:
+        tuple_lit += ','
+      body.append(f'  return _tn(_cls, ({tuple_lit}))')
+      src = f'def _convert_bq_row({", ".join(params)}):\n' + '\n'.join(body)
+      exec(src, ns)  # pylint: disable=exec-used
+      return ns['_convert_bq_row']
+
+    if not has_nested:
+      # Ultra-fast flat schema path (no nested records).
+      if not any(spec[1] for spec in field_specs_t):
+        names_t = tuple(field_names)
+
+        def _convert_flat_nullable(row):
+          return tuple_new(row_cls, [row.get(n) for n in names_t])
+
+        return _convert_flat_nullable
+
+      simple_specs = tuple((spec[0], spec[1]) for spec in field_specs_t)
+
+      def _convert_flat(row):
+        return tuple_new(
+            row_cls,
+            [row[n] if req else row.get(n) for n, req in simple_specs])
+
+      return _convert_flat
+
+    def _convert_nested_nt(row):
+      vals = []
+      append = vals.append
+      for name, is_req, is_rec, is_rep, child_conv in field_specs_t:
+        val = row[name] if is_req else row.get(name)
+        if is_rec and val:
+          if is_rep:
+            append([child_conv(rec) for rec in val])
+          else:
+            append(child_conv(val))
+        else:
+          append(val)
+      return tuple_new(row_cls, vals)
+
+    return _convert_nested_nt
+
+  row_cls_beam = apache_beam.pvalue.Row
+
+  def _convert_beam_row(row):
+    beam_row = {}
+    for name, is_req, is_rec, is_rep, child_conv in field_specs_t:
+      val = row[name] if is_req else row.get(name)
+      if is_rec and val:
+        if is_rep:
+          beam_row[name] = [child_conv(rec) for rec in val]
+        else:
+          beam_row[name] = child_conv(val)
+      else:
+        beam_row[name] = val
+    return row_cls_beam(**beam_row)
+
+  return _convert_beam_row
 
 
 def beam_row_from_dict(row: dict, schema):

@@ -1086,7 +1086,7 @@ class TestReadFromBigQueryQuotaProject(unittest.TestCase):
   def test_direct_read_wires_quota_project_into_cleanup(self, mock_cleanup):
     mock_cleanup.return_value = beam.Map(lambda x: x)
     transform = ReadFromBigQuery(
-        table='project:dataset.table',
+        query='SELECT 1',
         method=ReadFromBigQuery.Method.DIRECT_READ,
         quota_project_id='my-billing-project')
     p = TestPipeline()
@@ -1094,6 +1094,17 @@ class TestReadFromBigQueryQuotaProject(unittest.TestCase):
 
     self.assertEqual(
         mock_cleanup.call_args.kwargs['quota_project_id'], 'my-billing-project')
+
+  @mock.patch('apache_beam.io.gcp.bigquery._PassThroughThenCleanupTempDatasets')
+  def test_direct_read_table_skips_temp_dataset_cleanup(self, mock_cleanup):
+    transform = ReadFromBigQuery(
+        table='project:dataset.table',
+        method=ReadFromBigQuery.Method.DIRECT_READ,
+        quota_project_id='my-billing-project')
+    p = TestPipeline()
+    transform._expand_direct_read(beam.pvalue.PBegin(p))
+
+    mock_cleanup.assert_not_called()
 
   def test_quota_project_id_in_export_source_display_data(self):
     """Test that quota_project_id appears in display data for export source."""

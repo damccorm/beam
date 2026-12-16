@@ -241,7 +241,8 @@ class WriteRecordsToFile(beam.DoFn):
       schema,
       max_files_per_bundle=_DEFAULT_MAX_WRITERS_PER_BUNDLE,
       max_file_size=_DEFAULT_MAX_FILE_SIZE,
-      file_format=None):
+      file_format=None,
+      static_destination=None):
     """Initialize a :class:`WriteRecordsToFile`.
 
     Args:
@@ -250,12 +251,20 @@ class WriteRecordsToFile(beam.DoFn):
         whelming the worker memory.
       max_file_size (int): The maximum size in bytes for a file to be used in
         an export job.
+      static_destination: Optional fixed destination (``TableReference`` or
+        string). When set, input elements are raw row dicts instead of
+        ``(destination, row)`` tuples, avoiding a separate ``AppendDestination``
+        ParDo and per-row tuple/dict overhead.
 
     """
     self.schema = schema
     self.max_files_per_bundle = max_files_per_bundle
     self.max_file_size = max_file_size
     self.file_format = file_format or bigquery_tools.FileFormat.JSON
+    self._static_destination = static_destination
+    self._static_hash_dest = (
+        bigquery_tools.get_hashable_destination(static_destination)
+        if static_destination is not None else None)
 
   def display_data(self):
     return {
@@ -266,42 +275,110 @@ class WriteRecordsToFile(beam.DoFn):
 
   def start_bundle(self):
     self._destination_to_file_writer = {}
+    self._destination_row_counts = {}
+    self._last_raw_dest = None
+    self._last_hash_dest = None
+    self._single_file_path = None
+    self._single_writer = None
+    self._single_count = 0
+    self._tell_interval = 128 if self.max_file_size >= 1_000_000 else 1
 
   def process(self, element, file_prefix, *schema_side_inputs):
     """Take a tuple with (destination, row) and write to file or spill out.
 
+    When ``static_destination`` is set, ``element`` is the raw row dict.
     Destination may be a ``TableReference`` or a string, and row is a
     Python dictionary for a row to be inserted to BigQuery."""
-    destination = bigquery_tools.get_hashable_destination(element[0])
+    static_dest = self._static_hash_dest
+    if static_dest is not None:
+      writer = self._single_writer
+      if writer is None:
+        file_path, writer = _make_new_file_writer(
+            file_prefix,
+            static_dest,
+            self.file_format,
+            self.schema,
+            schema_side_inputs)
+        self._single_file_path = file_path
+        self._single_writer = writer
+        self._single_count = 0
+      writer.write(element)
+      count = self._single_count + 1
+      self._single_count = count
+      if self._tell_interval == 1 or (count & 127) == 0:
+        file_size = writer.tell()
+        if file_size > self.max_file_size:
+          file_path = self._single_file_path
+          writer.close()
+          self._single_writer = None
+          self._single_file_path = None
+          self._single_count = 0
+          return [
+              pvalue.TaggedOutput(
+                  WriteRecordsToFile.WRITTEN_FILE_TAG,
+                  (static_dest, (file_path, file_size)))
+          ]
+      return None
+
+    raw_dest = element[0]
+    if raw_dest == self._last_raw_dest and self._last_hash_dest is not None:
+      destination = self._last_hash_dest
+    else:
+      destination = bigquery_tools.get_hashable_destination(raw_dest)
+      self._last_raw_dest = raw_dest
+      self._last_hash_dest = destination
     row = element[1]
 
-    if destination not in self._destination_to_file_writer:
+    file_path_writer = self._destination_to_file_writer.get(destination)
+    if file_path_writer is None:
       if len(self._destination_to_file_writer) < self.max_files_per_bundle:
-        self._destination_to_file_writer[destination] = _make_new_file_writer(
+        file_path_writer = _make_new_file_writer(
             file_prefix,
             destination,
             self.file_format,
             self.schema,
             schema_side_inputs)
+        self._destination_to_file_writer[destination] = file_path_writer
+        self._destination_row_counts[destination] = 0
       else:
-        yield pvalue.TaggedOutput(
-            WriteRecordsToFile.UNWRITTEN_RECORD_TAG, element)
-        return
+        return [
+            pvalue.TaggedOutput(
+                WriteRecordsToFile.UNWRITTEN_RECORD_TAG, element)
+        ]
 
-    (file_path, writer) = self._destination_to_file_writer[destination]
+    (file_path, writer) = file_path_writer
 
     # TODO(pabloem): Is it possible for this to throw exception?
     writer.write(row)
 
-    file_size = writer.tell()
-    if file_size > self.max_file_size:
-      writer.close()
-      self._destination_to_file_writer.pop(destination)
-      yield pvalue.TaggedOutput(
-          WriteRecordsToFile.WRITTEN_FILE_TAG,
-          (destination, (file_path, file_size)))
+    count = self._destination_row_counts[destination] + 1
+    self._destination_row_counts[destination] = count
+    if self._tell_interval == 1 or (count & 127) == 0:
+      file_size = writer.tell()
+      if file_size > self.max_file_size:
+        writer.close()
+        self._destination_to_file_writer.pop(destination)
+        self._destination_row_counts.pop(destination, None)
+        return [
+            pvalue.TaggedOutput(
+                WriteRecordsToFile.WRITTEN_FILE_TAG,
+                (destination, (file_path, file_size)))
+        ]
+    return None
 
   def finish_bundle(self):
+    if self._single_writer is not None:
+      writer = self._single_writer
+      file_path = self._single_file_path
+      file_size = writer.tell()
+      writer.close()
+      self._single_writer = None
+      self._single_file_path = None
+      self._single_count = 0
+      yield pvalue.TaggedOutput(
+          WriteRecordsToFile.WRITTEN_FILE_TAG,
+          GlobalWindows.windowed_value(
+              (self._static_hash_dest, (file_path, file_size))))
     for destination, file_path_writer in \
         self._destination_to_file_writer.items():
       (file_path, writer) = file_path_writer
@@ -311,6 +388,9 @@ class WriteRecordsToFile(beam.DoFn):
           WriteRecordsToFile.WRITTEN_FILE_TAG,
           GlobalWindows.windowed_value((destination, (file_path, file_size))))
     self._destination_to_file_writer = {}
+    self._destination_row_counts = {}
+    self._last_raw_dest = None
+    self._last_hash_dest = None
 
 
 class WriteGroupedRecordsToFile(beam.DoFn):
@@ -334,6 +414,8 @@ class WriteGroupedRecordsToFile(beam.DoFn):
     rows = element[1]
 
     file_path, writer = None, None
+    tell_every_row = self.max_file_size < 1_000_000
+    row_count = 0
 
     for row in rows:
       if writer is None:
@@ -343,15 +425,19 @@ class WriteGroupedRecordsToFile(beam.DoFn):
             self.file_format,
             self.schema,
             schema_side_inputs)
+        row_count = 0
 
       writer.write(row)
+      row_count += 1
 
-      file_size = writer.tell()
-      if file_size > self.max_file_size:
-        writer.close()
-        yield (destination, (file_path, file_size))
-        file_path, writer = None, None
+      if tell_every_row or (row_count & 127) == 0:
+        file_size = writer.tell()
+        if file_size > self.max_file_size:
+          writer.close()
+          yield (destination, (file_path, file_size))
+          file_path, writer = None, None
     if writer is not None:
+      file_size = writer.tell()
       writer.close()
       yield (destination, (file_path, file_size))
 
@@ -1090,7 +1176,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
     else:
       return destination_file_kv_pc
 
-  def _write_files(self, destination_data_kv_pc, file_prefix_pcv):
+  def _write_files(
+      self, destination_data_kv_pc, file_prefix_pcv, static_destination=None):
     outputs = (
         destination_data_kv_pc
         | beam.ParDo(
@@ -1098,7 +1185,8 @@ class BigQueryBatchFileLoads(beam.PTransform):
                 schema=self.schema,
                 max_files_per_bundle=self.max_files_per_bundle,
                 max_file_size=self.max_file_size,
-                file_format=self._temp_file_format),
+                file_format=self._temp_file_format,
+                static_destination=static_destination),
             file_prefix_pcv,
             *self.schema_side_inputs).with_outputs(
                 WriteRecordsToFile.UNWRITTEN_RECORD_TAG,
@@ -1360,19 +1448,32 @@ class BigQueryBatchFileLoads(beam.PTransform):
             file_prefix_generator(
                 self._validate, self._custom_gcs_temp_location, temp_location)))
 
-    destination_data_kv_pc = (
-        pcoll
-        | "RewindowIntoGlobal" >> self._window_fn()
-        | "AppendDestination" >> beam.ParDo(
-            bigquery_tools.AppendDestinationsFn(self.destination),
-            *self.table_side_inputs))
-
-    if not self.with_auto_sharding:
-      all_destination_file_pairs_pc = self._write_files(
-          destination_data_kv_pc, file_prefix_pcv)
+    if (self.is_streaming_pipeline or pcoll.producer is None or
+        not pcoll.windowing.is_default()):
+      windowed_pc = pcoll | "RewindowIntoGlobal" >> self._window_fn()
     else:
-      all_destination_file_pairs_pc = self._write_files_with_auto_sharding(
-          destination_data_kv_pc, file_prefix_pcv)
+      windowed_pc = pcoll
+
+    use_static_dest = (
+        not self.with_auto_sharding and not callable(self.destination) and
+        not isinstance(self.destination, vp.ValueProvider) and
+        not self.table_side_inputs and self.max_files_per_bundle >= 1)
+
+    if use_static_dest:
+      all_destination_file_pairs_pc = self._write_files(
+          windowed_pc, file_prefix_pcv, static_destination=self.destination)
+    else:
+      destination_data_kv_pc = (
+          windowed_pc
+          | "AppendDestination" >> beam.ParDo(
+              bigquery_tools.AppendDestinationsFn(self.destination),
+              *self.table_side_inputs))
+      if not self.with_auto_sharding:
+        all_destination_file_pairs_pc = self._write_files(
+            destination_data_kv_pc, file_prefix_pcv)
+      else:
+        all_destination_file_pairs_pc = self._write_files_with_auto_sharding(
+            destination_data_kv_pc, file_prefix_pcv)
 
     grouped_files_pc = (
         all_destination_file_pairs_pc

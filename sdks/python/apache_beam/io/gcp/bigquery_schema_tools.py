@@ -22,6 +22,7 @@ NOTHING IN THIS FILE HAS BACKWARDS COMPATIBILITY GUARANTEES.
 """
 
 import datetime
+import operator
 from collections.abc import Sequence
 from typing import Optional
 
@@ -137,12 +138,36 @@ def convert_to_usertype(
 class BeamSchemaConversionDoFn(DoFn):
   def __init__(self, pcoll_val_ctor):
     self._pcoll_val_ctor = pcoll_val_ctor
+    self._field_names = tuple(getattr(pcoll_val_ctor, '_fields', ()))
+    self._num_fields = len(self._field_names)
+    self._is_namedtuple = bool(
+        self._num_fields and issubclass(pcoll_val_ctor, tuple))
+    self._getter = (
+        operator.itemgetter(*self._field_names) if self._num_fields else None)
+    self._ts_fields = tuple(
+        name for name, ann in getattr(
+            pcoll_val_ctor, '__annotations__', {}).items()
+        if ann is apache_beam.utils.timestamp.Timestamp or
+        apache_beam.utils.timestamp.Timestamp in getattr(ann, '__args__', ()))
 
   def process(self, dict_of_tuples):
+    from_utc = apache_beam.utils.timestamp.Timestamp.from_utc_datetime
+    if self._is_namedtuple and len(dict_of_tuples) == self._num_fields:
+      for k in self._ts_fields:
+        v = dict_of_tuples.get(k)
+        if isinstance(v, datetime.datetime):
+          dict_of_tuples[k] = from_utc(v)
+      try:
+        vals = self._getter(dict_of_tuples)
+      except KeyError:
+        return [self._pcoll_val_ctor(**dict_of_tuples)]
+      if self._num_fields == 1:
+        vals = (vals, )
+      return [tuple.__new__(self._pcoll_val_ctor, vals)]
     for k, v in dict_of_tuples.items():
       if isinstance(v, datetime.datetime):
-        dict_of_tuples[k] = beam.utils.timestamp.Timestamp.from_utc_datetime(v)
-    yield self._pcoll_val_ctor(**dict_of_tuples)
+        dict_of_tuples[k] = from_utc(v)
+    return [self._pcoll_val_ctor(**dict_of_tuples)]
 
   def infer_output_type(self, input_type):
     return self._pcoll_val_ctor

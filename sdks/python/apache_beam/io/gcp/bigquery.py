@@ -360,6 +360,9 @@ https://github.com/apache/beam/blob/master/sdks/python/OWNERS
 # pytype: skip-file
 
 import collections
+import concurrent.futures
+import datetime
+import decimal
 import io
 import itertools
 import json
@@ -1453,19 +1456,41 @@ class _CustomBigQueryStorageStreamSource(BoundedSource):
     read_rows_kwargs = {'retry_delay_callback': self.retry_delay_callback}
     if self.timeout is not None:
       read_rows_kwargs['timeout'] = self.timeout
-    row_iter = iter(
-        storage_client.read_rows(self.read_stream_name,
-                                 **read_rows_kwargs).rows())
-    row = next(row_iter, None)
-    # Handling the case where the user might provide very selective filters
-    # which can result in read_rows_response being empty.
-    if row is None:
-      return iter([])
+    rows_iterable = storage_client.read_rows(
+        self.read_stream_name, **read_rows_kwargs).rows()
 
-    while row is not None:
-      py_row = dict(map(lambda item: (item[0], item[1].as_py()), row.items()))
-      row = next(row_iter, None)
-      yield py_row
+    # Fast path: decode entire Arrow RecordBatch pages directly from C buffers
+    # (or via batch.to_pylist()) instead of per-row / per-cell pa.Scalar loops.
+    pages = getattr(rows_iterable, 'pages', None)
+    if pages is not None:
+      try:
+        from apache_beam.io import _parquet_fast
+      except ImportError:
+        _parquet_fast = None
+      try:
+        import pyarrow as _pa
+        _record_batch_cls = _pa.RecordBatch
+      except ImportError:
+        _record_batch_cls = None
+      for page in pages:
+        parser = getattr(page, '_stream_parser', None)
+        msg = getattr(page, '_message', None)
+        if parser is not None and msg is not None:
+          batch = parser.to_arrow(msg)
+        else:
+          batch = page.to_arrow()
+        if (_parquet_fast is not None and _record_batch_cls is not None and
+            isinstance(batch, _record_batch_cls)):
+          it = _parquet_fast.iter_arrow_batch_dicts(batch)
+          if it is not None:
+            yield from it
+            continue
+        yield from batch.to_pylist()
+      return
+
+    row_iter = iter(rows_iterable)
+    for row in row_iter:
+      yield {k: v.as_py() for k, v in row.items()}
 
   def read_avro(self):
     storage_client = bigquery_tools.create_bq_storage_client(
@@ -1496,21 +1521,51 @@ class _ReadReadRowsResponsesWithFastAvro():
         json.loads(self.read_rows_response.avro_schema.schema))
     self.bytes_reader = io.BytesIO(
         self.read_rows_response.avro_rows.serialized_binary_rows)
+    self._gen = self._iter_rows()
+
+  def _iter_rows(self):
+    schema = self.avro_schema
+    fast_spec = None
+    decode_records = None
+    try:
+      from apache_beam.io import _avro_fast
+      fast_spec = _avro_fast.compile_schema(schema)
+      decode_records = _avro_fast.decode_records
+    except ImportError:
+      fast_spec = None
+
+    resp = self.read_rows_response
+    if fast_spec is not None:
+      while resp is not None:
+        avro_rows = resp.avro_rows
+        raw = avro_rows.serialized_binary_rows
+        row_count = getattr(avro_rows, 'row_count', 0)
+        if raw:
+          yield from decode_records(
+              raw, fast_spec, row_count if row_count > 0 else -1)
+        resp = next(self.read_rows_iterator, None)
+        self.read_rows_response = resp
+      return
+
+    schemaless_reader = fastavro.schemaless_reader
+    buf = self.bytes_reader
+    while resp is not None:
+      while True:
+        try:
+          yield schemaless_reader(buf, schema)
+        except (StopIteration, EOFError):
+          break
+      resp = next(self.read_rows_iterator, None)
+      self.read_rows_response = resp
+      if resp is not None:
+        buf = io.BytesIO(resp.avro_rows.serialized_binary_rows)
+        self.bytes_reader = buf
 
   def __iter__(self):
-    return self
+    return self._gen
 
   def __next__(self):
-    try:
-      return fastavro.schemaless_reader(self.bytes_reader, self.avro_schema)
-    except (StopIteration, EOFError):
-      self.read_rows_response = next(self.read_rows_iterator, None)
-      if self.read_rows_response is not None:
-        self.bytes_reader = io.BytesIO(
-            self.read_rows_response.avro_rows.serialized_binary_rows)
-        return fastavro.schemaless_reader(self.bytes_reader, self.avro_schema)
-      else:
-        raise StopIteration
+    return next(self._gen)
 
 
 @deprecated(since='2.11.0', current="WriteToBigQuery")
@@ -1525,7 +1580,61 @@ def BigQuerySink(*args, validate=False, **kwargs):
 _KNOWN_TABLES = set()
 # Primitive scalar types that do not contain nested object references and can be
 # sized directly via sys.getsizeof without gc.get_referents traversal.
-_PRIMITIVE_SIZEOF_TYPES = (str, int, float, bool, bytes, type(None))
+_PRIMITIVE_SIZEOF_TYPES = (
+    str,
+    int,
+    float,
+    bool,
+    bytes,
+    type(None),
+    decimal.Decimal,
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+)
+
+
+def _fast_nested_size(obj, getsizeof, prim_types):
+  """Iterative byte size estimator for nested dict/list/tuple of primitives.
+  Returns -1 if an unknown/custom object type is encountered."""
+  total = 0
+  stack = [obj]
+  while stack:
+    cur = stack.pop()
+    t = type(cur)
+    if t in prim_types:
+      if cur is not None:
+        total += getsizeof(cur)
+    elif t is dict:
+      total += getsizeof(cur)
+      for k, v in cur.items():
+        if type(k) in prim_types:
+          if k is not None:
+            total += getsizeof(k)
+        else:
+          return -1
+        vt = type(v)
+        if vt in prim_types:
+          if v is not None:
+            total += getsizeof(v)
+        elif vt is dict or vt is list or vt is tuple:
+          stack.append(v)
+        else:
+          return -1
+    elif t is list or t is tuple:
+      total += getsizeof(cur)
+      for item in cur:
+        it = type(item)
+        if it in prim_types:
+          if item is not None:
+            total += getsizeof(item)
+        elif it is dict or it is list or it is tuple:
+          stack.append(item)
+        else:
+          return -1
+    else:
+      return -1
+  return total
 
 
 def _fast_row_and_insert_id_size(row_and_insert_id):
@@ -1533,27 +1642,33 @@ def _fast_row_and_insert_id_size(row_and_insert_id):
 
   ``objsize.get_deep_size`` traverses the Python object graph via
   ``gc.get_referents`` and tracks visited object IDs on every call. When the row
-  is a flat ``dict`` of primitive keys and values, we can sum ``sys.getsizeof``
-  directly and fall back to ``get_deep_size`` only if nested containers or
-  non-primitive values are encountered.
+  is a ``dict`` of primitive and nested ``dict``/``list``/``tuple`` values, we
+  sum ``sys.getsizeof`` directly and fall back to ``get_deep_size`` only if
+  unknown object types are encountered.
   """
   if type(row_and_insert_id) is tuple and len(row_and_insert_id) == 2:
     row, insert_id = row_and_insert_id
-    if type(row) is dict and type(insert_id) in _PRIMITIVE_SIZEOF_TYPES:
+    prim_types = _PRIMITIVE_SIZEOF_TYPES
+    if type(row) is dict and type(insert_id) in prim_types:
       getsizeof = sys.getsizeof
       total = getsizeof(row_and_insert_id) + getsizeof(row)
-      # objsize.get_deep_size ignores None singletons (which are not tracked by
-      # the cyclic garbage collector).
       if insert_id is not None:
         total += getsizeof(insert_id)
       for k, v in row.items():
-        if not (type(k) in _PRIMITIVE_SIZEOF_TYPES and
-                type(v) in _PRIMITIVE_SIZEOF_TYPES):
+        if type(k) not in prim_types:
           return get_deep_size(row_and_insert_id)
-        # Avoid double-counting if a column value references the same object as
-        # insert_id, and skip None values to match get_deep_size behavior.
-        total += getsizeof(k) + (
-            getsizeof(v) if v is not None and v is not insert_id else 0)
+        total += getsizeof(k)
+        vt = type(v)
+        if vt in prim_types:
+          if v is not None and v is not insert_id:
+            total += getsizeof(v)
+        elif vt is dict or vt is list or vt is tuple:
+          nested = _fast_nested_size(v, getsizeof, prim_types)
+          if nested < 0:
+            return get_deep_size(row_and_insert_id)
+          total += nested
+        else:
+          return get_deep_size(row_and_insert_id)
       return total
   return get_deep_size(row_and_insert_id)
 
@@ -1561,8 +1676,8 @@ def _fast_row_and_insert_id_size(row_and_insert_id):
 class BigQueryWriteFn(DoFn):
   """A ``DoFn`` that streams writes to BigQuery once the table is created."""
 
-  DEFAULT_MAX_BUFFERED_ROWS = 2000
-  DEFAULT_MAX_BATCH_SIZE = 500
+  DEFAULT_MAX_BUFFERED_ROWS = 4000
+  DEFAULT_MAX_BATCH_SIZE = 1000
 
   FAILED_ROWS = 'FailedRows'
   FAILED_ROWS_WITH_ERRORS = 'FailedRowsWithErrors'
@@ -1678,6 +1793,10 @@ class BigQueryWriteFn(DoFn):
     self.ignore_unknown_columns = ignore_unknown_columns
     self._max_retries = max_retries
     self._max_insert_payload_size = max_insert_payload_size
+    self._table_ref_cache = {}
+    self._flush_executor = None
+    self._pending_flushes = collections.deque()
+    self._max_concurrent_flushes = 4
 
   def display_data(self):
     return {
@@ -1718,6 +1837,17 @@ class BigQueryWriteFn(DoFn):
 
   def start_bundle(self):
     self._reset_rows_buffer()
+    self._total_buffered_rows = 0
+    if not hasattr(self, '_table_ref_cache'):
+      self._table_ref_cache = {}
+    if not hasattr(self, '_pending_flushes'):
+      self._pending_flushes = collections.deque()
+    else:
+      self._pending_flushes.clear()
+    if not hasattr(self, '_flush_executor'):
+      self._flush_executor = None
+    if not hasattr(self, '_max_concurrent_flushes'):
+      self._max_concurrent_flushes = 4
 
     if not self.bigquery_wrapper:
       self.bigquery_wrapper = bigquery_tools.BigQueryWrapper(
@@ -1727,6 +1857,22 @@ class BigQueryWriteFn(DoFn):
         bigquery_tools.BigQueryWrapper.HISTOGRAM_METRIC_LOGGER.
         minimum_logging_frequency_msec
     ) = self.streaming_api_logging_frequency_sec * 1000
+
+  def teardown(self):
+    executor = getattr(self, '_flush_executor', None)
+    if executor is not None:
+      executor.shutdown(wait=True)
+      self._flush_executor = None
+
+  def _get_table_reference(self, destination):
+    table_ref = self._table_ref_cache.get(destination)
+    if table_ref is None:
+      table_ref = bigquery_tools.parse_table_reference(destination)
+      if table_ref.projectId is None:
+        table_ref.projectId = vp.RuntimeValueProvider.get_value(
+            'project', str, '')
+      self._table_ref_cache[destination] = table_ref
+    return table_ref
 
   def _create_table_if_needed(self, table_reference, schema=None):
     str_table_reference = '%s:%s.%s' % (
@@ -1821,18 +1967,19 @@ class BigQueryWriteFn(DoFn):
       if ((self._destination_buffer_byte_size[destination] + row_byte_size
            > self._max_insert_payload_size) or
           len(self._rows_buffer[destination]) >= self._max_batch_size):
-        flushed_batch = self._flush_batch(destination)
+        flushed_batch = self._flush_batch(destination, async_ok=True)
         # After flushing our existing batch, we now buffer the current row
         # for the next flush
         self._rows_buffer[destination].append((row_and_insert_id, window_value))
         self._destination_buffer_byte_size[destination] = row_byte_size
+        self._total_buffered_rows += 1
         return flushed_batch
 
       self._rows_buffer[destination].append((row_and_insert_id, window_value))
       self._destination_buffer_byte_size[destination] += row_byte_size
       self._total_buffered_rows += 1
       if self._total_buffered_rows >= self._max_buffered_rows:
-        return self._flush_all_batches()
+        return self._flush_all_batches(async_ok=True)
     else:
       # The input is already batched per destination
       # but we verify the payload size.
@@ -1882,41 +2029,67 @@ class BigQueryWriteFn(DoFn):
   def finish_bundle(self):
     bigquery_tools.BigQueryWrapper.HISTOGRAM_METRIC_LOGGER.log_metrics(
         reset_after_logging=True)
-    return self._flush_all_batches()
+    return self._flush_all_batches(async_ok=False)
 
-  def _flush_all_batches(self):
+  def _consume_flush_result(self, res):
+    destination, failed_rows, batch_len, latencies, fail_counts, throttled = res
+    self.batch_size_metric.update(batch_len)
+    for lat in latencies:
+      self.batch_latency_metric.update(lat)
+    for fc in fail_counts:
+      self.failed_rows_metric.update(fc)
+    if throttled:
+      self._throttled_secs.inc(throttled)
+    if not failed_rows:
+      return []
+    out = []
+    for row, err, w in failed_rows:
+      out.append(
+          pvalue.TaggedOutput(
+              BigQueryWriteFn.FAILED_ROWS_WITH_ERRORS,
+              w.with_value((destination, row, err))))
+    for row, unused_err, w in failed_rows:
+      out.append(
+          pvalue.TaggedOutput(
+              BigQueryWriteFn.FAILED_ROWS, w.with_value((destination, row))))
+    return out
+
+  def _drain_pending_flushes(self, drain_all=False):
+    outputs = []
+    if not hasattr(self, '_pending_flushes') or not self._pending_flushes:
+      return outputs
+    if drain_all:
+      while self._pending_flushes:
+        fut = self._pending_flushes.popleft()
+        outputs.extend(self._consume_flush_result(fut.result()))
+      return outputs
+    # Drain any already completed futures and enforce max concurrency.
+    while self._pending_flushes and (
+        self._pending_flushes[0].done() or
+        len(self._pending_flushes) >= self._max_concurrent_flushes):
+      fut = self._pending_flushes.popleft()
+      outputs.extend(self._consume_flush_result(fut.result()))
+    return outputs
+
+  def _flush_all_batches(self, async_ok=False):
     _LOGGER.debug(
         'Attempting to flush to all destinations. Total buffered: %s',
         self._total_buffered_rows)
 
-    return itertools.chain(
-        *[
-            self._flush_batch(destination)
-            for destination in list(self._rows_buffer.keys())
-            if self._rows_buffer[destination]
-        ])
+    outputs = []
+    for destination in list(self._rows_buffer.keys()):
+      if self._rows_buffer[destination]:
+        outputs.extend(self._flush_batch(destination, async_ok=async_ok))
+    if not async_ok:
+      outputs.extend(self._drain_pending_flushes(drain_all=True))
+    return outputs
 
-  def _flush_batch(self, destination):
-
-    # Flush the current batch of rows to BigQuery.
-    rows_and_insert_ids_with_windows = self._rows_buffer[destination]
-    table_reference = bigquery_tools.parse_table_reference(destination)
-    if table_reference.projectId is None:
-      table_reference.projectId = vp.RuntimeValueProvider.get_value(
-          'project', str, '')
-
-    _LOGGER.debug(
-        'Flushing data to %s. Total %s rows.',
-        destination,
-        len(rows_and_insert_ids_with_windows))
-    self.batch_size_metric.update(len(rows_and_insert_ids_with_windows))
-
-    rows_and_insert_ids, window_values = zip(*rows_and_insert_ids_with_windows)
-    rows = [r[0] for r in rows_and_insert_ids]
-    if self.ignore_insert_ids:
-      insert_ids = [None for r in rows_and_insert_ids]
-    else:
-      insert_ids = [r[1] for r in rows_and_insert_ids]
+  def _execute_insert_batch(
+      self, destination, table_reference, rows, insert_ids, window_values):
+    batch_len = len(rows)
+    latencies = []
+    fail_counts = []
+    throttled_total = 0.0
 
     backoff_calculator = iter(
         retry.FuzzedExponentialIntervals(
@@ -1934,7 +2107,7 @@ class BigQueryWriteFn(DoFn):
           insert_ids=insert_ids,
           skip_invalid_rows=True,
           ignore_unknown_values=self.ignore_unknown_columns)
-      self.batch_latency_metric.update((time.time() - start) * 1000)
+      latencies.append((time.time() - start) * 1000)
 
       failed_rows = [(
           rows[entry['index']], entry["errors"], window_values[entry['index']])
@@ -1949,13 +2122,10 @@ class BigQueryWriteFn(DoFn):
           for entry in errors) and retry_backoff is not None
 
       if not passed:
-        self.failed_rows_metric.update(len(failed_rows))
+        fail_counts.append(len(failed_rows))
         message = (
             'There were errors inserting to BigQuery. Will{} retry. '
             'Errors were {}'.format(("" if should_retry else " not"), errors))
-
-        # The log level is:
-        # - WARNING when should_retry is true, else ERROR.
 
         if (should_retry and
             self._retry_strategy in [RetryStrategy.RETRY_ON_TRANSIENT_ERROR,
@@ -1972,30 +2142,57 @@ class BigQueryWriteFn(DoFn):
         _LOGGER.info(
             'Sleeping %s seconds before retrying insertion.', retry_backoff)
         time.sleep(retry_backoff)
-        # We can now safely discard all information about successful rows and
-        # just focus on the failed ones
         rows = [fr[0] for fr in failed_rows]
         window_values = [fr[2] for fr in failed_rows]
         insert_ids = failed_insert_ids
-        self._throttled_secs.inc(retry_backoff)
+        throttled_total += retry_backoff
 
-    self._total_buffered_rows -= len(self._rows_buffer[destination])
-    del self._rows_buffer[destination]
-    if destination in self._destination_buffer_byte_size:
-      del self._destination_buffer_byte_size[destination]
+    return (
+        destination,
+        failed_rows,
+        batch_len,
+        latencies,
+        fail_counts,
+        throttled_total)
 
-    return itertools.chain(
-        [
-            pvalue.TaggedOutput(
-                BigQueryWriteFn.FAILED_ROWS_WITH_ERRORS,
-                w.with_value((destination, row, err)))
-            for row, err, w in failed_rows
-        ],
-        [
-            pvalue.TaggedOutput(
-                BigQueryWriteFn.FAILED_ROWS, w.with_value((destination, row)))
-            for row, unused_err, w in failed_rows
-        ])
+  def _flush_batch(self, destination, async_ok=False):
+    # Flush the current batch of rows to BigQuery.
+    rows_and_insert_ids_with_windows = self._rows_buffer.pop(destination)
+    self._total_buffered_rows -= len(rows_and_insert_ids_with_windows)
+    self._destination_buffer_byte_size.pop(destination, None)
+
+    table_reference = self._get_table_reference(destination)
+
+    _LOGGER.debug(
+        'Flushing data to %s. Total %s rows.',
+        destination,
+        len(rows_and_insert_ids_with_windows))
+
+    rows = [item[0][0] for item in rows_and_insert_ids_with_windows]
+    window_values = [item[1] for item in rows_and_insert_ids_with_windows]
+    if self.ignore_insert_ids:
+      insert_ids = [None] * len(rows)
+    else:
+      insert_ids = [item[0][1] for item in rows_and_insert_ids_with_windows]
+
+    if (async_ok and self.test_client is None and
+        getattr(self, '_max_concurrent_flushes', 1) > 1):
+      if self._flush_executor is None:
+        self._flush_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_concurrent_flushes)
+      fut = self._flush_executor.submit(
+          self._execute_insert_batch,
+          destination,
+          table_reference,
+          rows,
+          insert_ids,
+          window_values)
+      self._pending_flushes.append(fut)
+      return self._drain_pending_flushes(drain_all=False)
+
+    res = self._execute_insert_batch(
+        destination, table_reference, rows, insert_ids, window_values)
+    return self._consume_flush_result(res)
 
 
 # The number of shards per destination when writing via streaming inserts.
@@ -2046,16 +2243,22 @@ class _StreamToBigQuery(PTransform):
     self._max_insert_payload_size = max_insert_payload_size
 
   class InsertIdPrefixFn(DoFn):
+    def __init__(self, ignore_insert_ids=False):
+      self._ignore_insert_ids = ignore_insert_ids
+
     def start_bundle(self):
-      self.prefix = str(uuid.uuid4())
-      self._row_count = 0
+      if not self._ignore_insert_ids:
+        self.prefix = str(uuid.uuid4())
+        self._row_count = 0
 
     def process(self, element):
       key = element[0]
       value = element[1]
+      if self._ignore_insert_ids:
+        return [(key, (value, None))]
       insert_id = '%s-%s' % (self.prefix, self._row_count)
       self._row_count += 1
-      yield (key, (value, insert_id))
+      return [(key, (value, insert_id))]
 
   def expand(self, input):
     quota_project_id = bigquery_tools._quota_project_id_from_options(
@@ -2081,17 +2284,14 @@ class _StreamToBigQuery(PTransform):
       value = element[1]
       return ((key, random.randint(0, self._num_streaming_keys)), value)
 
-    def _restore_table_ref(sharded_table_ref_elems_kv):
-      sharded_table_ref = sharded_table_ref_elems_kv[0]
-      table_ref = bigquery_tools.parse_table_reference(sharded_table_ref)
-      return (table_ref, sharded_table_ref_elems_kv[1])
-
     tagged_data = (
         input
         | 'AppendDestination' >> beam.ParDo(
             bigquery_tools.AppendDestinationsFn(self.table_reference),
             *self.table_side_inputs)
-        | 'AddInsertIds' >> beam.ParDo(_StreamToBigQuery.InsertIdPrefixFn())
+        | 'AddInsertIds' >> beam.ParDo(
+            _StreamToBigQuery.InsertIdPrefixFn(
+                ignore_insert_ids=self.ignore_insert_ids))
         |
         'ToHashableTableRef' >> beam.Map(bigquery_tools.to_hashable_table_ref))
 
@@ -2105,11 +2305,6 @@ class _StreamToBigQuery(PTransform):
       # Auto-sharding is achieved via GroupIntoBatches.WithShardedKey
       # transform which shards, groups and at the same time batches the table
       # rows to be inserted to BigQuery.
-
-      # Firstly the keys of tagged_data (table references) are converted to a
-      # hashable format. This is needed to work with the keyed states used by
-      # GroupIntoBatches. After grouping and batching is done, original table
-      # references are restored.
       tagged_data = (
           tagged_data
           | 'WithAutoSharding' >> beam.GroupIntoBatches.WithShardedKey(
@@ -2120,7 +2315,6 @@ class _StreamToBigQuery(PTransform):
 
     return (
         tagged_data
-        | 'FromHashableTableRef' >> beam.Map(_restore_table_ref)
         | 'StreamInsertRows' >> ParDo(
             bigquery_write_fn, *self.schema_side_inputs).with_outputs(
                 BigQueryWriteFn.FAILED_ROWS,
@@ -3002,6 +3196,31 @@ class StorageWriteToBigQuery(PTransform):
     def __exit__(self, *args):
       pass
 
+  class _CompiledDictToBeamRowDoFn(DoFn):
+    def __init__(self, schema, dynamic_destinations):
+      self._schema = schema
+      self._dynamic_destinations = dynamic_destinations
+      self._converter = None
+      self._dyn_cls = None
+
+    def setup(self):
+      self._converter = bigquery_tools.compile_bq_dict_to_row_converter(
+          self._schema, use_namedtuple=True)
+      if self._dynamic_destinations:
+        self._dyn_cls = collections.namedtuple(
+            '_BqDynDestRow',
+            [
+                StorageWriteToBigQuery.DESTINATION,
+                StorageWriteToBigQuery.RECORD,
+            ])
+
+    def process(self, element):
+      if self._dynamic_destinations:
+        return (
+            tuple.__new__(
+                self._dyn_cls, (element[0], self._converter(element[1]))), )
+      return (self._converter(element), )
+
   class ConvertToBeamRows(PTransform):
     def __init__(self, schema, dynamic_destinations, type_overrides=None):
       self.schema = schema
@@ -3009,26 +3228,11 @@ class StorageWriteToBigQuery(PTransform):
       self.type_overrides = type_overrides
 
     def expand(self, input_dicts):
-      if self.dynamic_destinations:
-        return (
-            input_dicts
-            | "Convert dict to Beam Row" >> beam.Map(
-                lambda row, schema=DoFn.SetupContextParam(
-                    StorageWriteToBigQuery.ConvertToBeamRowsSetupSchema, args=
-                    [self.schema]): beam.Row(
-                        **{
-                            StorageWriteToBigQuery.DESTINATION: row[0],
-                            StorageWriteToBigQuery.RECORD: bigquery_tools.
-                            beam_row_from_dict(row[1], schema)
-                        })))
-      else:
-        return (
-            input_dicts
-            | "Convert dict to Beam Row" >> beam.Map(
-                lambda row, schema=DoFn.SetupContextParam(
-                    StorageWriteToBigQuery.ConvertToBeamRowsSetupSchema, args=[
-                        self.schema
-                    ]): bigquery_tools.beam_row_from_dict(row, schema)))
+      return (
+          input_dicts
+          | "Convert dict to Beam Row" >> beam.ParDo(
+              StorageWriteToBigQuery._CompiledDictToBeamRowDoFn(
+                  self.schema, self.dynamic_destinations)))
 
     def with_output_types(self):
       row_type_hints = bigquery_tools.get_beam_typehints_from_tableschema(
@@ -3313,6 +3517,22 @@ class ReadFromBigQuery(PTransform):
     else:
       project_id = pcoll.pipeline.options.view_as(GoogleCloudOptions).project
 
+    source = _CustomBigQueryStorageSource(
+        pipeline_options=pcoll.pipeline.options,
+        method=self.method,
+        use_native_datetime=self.use_native_datetime,
+        temp_table=temp_table_ref,
+        bigquery_dataset_labels=self.bigquery_dataset_labels,
+        *self._args,
+        **self._kwargs)
+    read_pcoll = pcoll | beam.io.Read(source)
+
+    # DIRECT_READ only creates a temporary dataset/table when executing a query
+    # (see _CustomBigQueryStorageSource.split). Skip the per-element PassThrough
+    # DoFn and cleanup stage for direct table reads.
+    if source.query is None:
+      return read_pcoll
+
     pipeline_details = {}
     if temp_table_ref is not None:
       pipeline_details['temp_table_ref'] = temp_table_ref
@@ -3329,16 +3549,7 @@ class ReadFromBigQuery(PTransform):
         | 'MapProjectToCleanup' >> beam.Map(_get_pipeline_details))
 
     return (
-        pcoll
-        | beam.io.Read(
-            _CustomBigQueryStorageSource(
-                pipeline_options=pcoll.pipeline.options,
-                method=self.method,
-                use_native_datetime=self.use_native_datetime,
-                temp_table=temp_table_ref,
-                bigquery_dataset_labels=self.bigquery_dataset_labels,
-                *self._args,
-                **self._kwargs))
+        read_pcoll
         | _PassThroughThenCleanupTempDatasets(
             project_to_cleanup_pcoll,
             quota_project_id=self._kwargs.get('quota_project_id')))

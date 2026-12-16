@@ -330,6 +330,79 @@ public class GcsUtilV2Test {
     assertSame(shared.getOptions().getCredentials(), scoped.getOptions().getCredentials());
   }
 
+  @Test
+  public void testLargePutUploadIsCoalescedInto64KiBWrites() throws IOException {
+    GcsUtilV2 gcsUtil = gcsUtilV2(true);
+    MetricsContainerImpl container = new MetricsContainerImpl(null);
+    for (Storage client :
+        new Storage[] {
+          gcsUtil.storageWithHttpMetrics(null, true),
+          gcsUtil.storageWithHttpMetrics(container, true)
+        }) {
+      HttpRequestInitializer init = initializerOf(client);
+      MockHttpTransport transport =
+          new MockHttpTransport.Builder()
+              .setLowLevelHttpResponse(new MockLowLevelHttpResponse().setStatusCode(200))
+              .build();
+      byte[] chunk8k = new byte[8 * 1024];
+      com.google.api.client.http.HttpContent large =
+          new com.google.api.client.http.HttpContent() {
+            @Override
+            public long getLength() {
+              return 256 * 1024;
+            }
+
+            @Override
+            public String getType() {
+              return "application/octet-stream";
+            }
+
+            @Override
+            public boolean retrySupported() {
+              return true;
+            }
+
+            @Override
+            public void writeTo(java.io.OutputStream out) throws IOException {
+              for (int i = 0; i < 32; i++) {
+                out.write(chunk8k, 0, chunk8k.length);
+              }
+            }
+          };
+      com.google.api.client.http.HttpRequest req =
+          transport
+              .createRequestFactory(init)
+              .buildPutRequest(new GenericUrl("https://storage.googleapis.com/upload"), large);
+      req.execute();
+      assertTrue(req.getContent() instanceof GcsUtilV2.BufferedWriteHttpContent);
+      List<Integer> writeSizes = new java.util.ArrayList<>();
+      req.getContent()
+          .writeTo(
+              new java.io.OutputStream() {
+                @Override
+                public void write(int b) {
+                  writeSizes.add(1);
+                }
+
+                @Override
+                public void write(byte[] b, int off, int len) {
+                  writeSizes.add(len);
+                }
+              });
+      assertEquals(java.util.Arrays.asList(65536, 65536, 65536, 65536), writeSizes);
+
+      // Small PUT (< 64 KiB) is not wrapped.
+      com.google.api.client.http.ByteArrayContent small =
+          new com.google.api.client.http.ByteArrayContent("application/octet-stream", new byte[16]);
+      com.google.api.client.http.HttpRequest smallReq =
+          transport
+              .createRequestFactory(init)
+              .buildPutRequest(new GenericUrl("https://storage.googleapis.com/upload"), small);
+      smallReq.execute();
+      assertSame(small, smallReq.getContent());
+    }
+  }
+
   private static long counter(MetricsContainerImpl container, String name) {
     return container.getCounter(MetricName.named(GcsUtil.METRIC_NAMESPACE, name)).getCumulative();
   }
@@ -1319,5 +1392,372 @@ public class GcsUtilV2Test {
                 ImmutableList.of("gs://testbucket/ok", "gs://testbucket/forbidden"),
                 ImmutableList.of("gs://testbucket/ok.bak", "gs://testbucket/forbidden.bak"),
                 StandardMoveOptions.IGNORE_MISSING_FILES));
+  }
+
+  @Test
+  public void testV2AsyncPipelinedWritePreservesOrderAndRunsOffCallerThread() throws IOException {
+    int chunkSize = 256 * 1024;
+    ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    java.util.Set<Thread> writerThreads = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    WriteChannel writer = Mockito.mock(WriteChannel.class);
+    when(writer.write(any(ByteBuffer.class)))
+        .thenAnswer(
+            invocation -> {
+              writerThreads.add(Thread.currentThread());
+              ByteBuffer buf = invocation.getArgument(0);
+              int n = buf.remaining();
+              byte[] tmp = new byte[n];
+              buf.get(tmp);
+              synchronized (captured) {
+                captured.write(tmp);
+              }
+              return n;
+            });
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(storageWritingTo(writer));
+    CreateOptions opts =
+        CreateOptions.builder()
+            .setExpectFileToNotExist(true)
+            .setUploadBufferSizeBytes(chunkSize)
+            .build();
+    byte[] payload = new byte[chunkSize * 3 + 137];
+    for (int i = 0; i < payload.length; i++) {
+      payload[i] = (byte) ((i * 31 + 7) & 0xff);
+    }
+    try (WritableByteChannel ch =
+        gcsUtil.create(GcsPath.fromComponents("testbucket", "async-obj"), opts)) {
+      int off = 0;
+      while (off < payload.length) {
+        int step = Math.min(64 * 1024 + 13, payload.length - off);
+        assertEquals(step, ch.write(ByteBuffer.wrap(payload, off, step)));
+        off += step;
+      }
+    }
+    org.junit.Assert.assertArrayEquals(payload, captured.toByteArray());
+    assertTrue(
+        "Expected at least one chunk upload on a background thread",
+        writerThreads.stream().anyMatch(t -> t != Thread.currentThread()));
+    verify(writer).close();
+  }
+
+  @Test
+  public void testV2AsyncPipelinedWriteFailureDoesNotFinalizeTruncatedObject() throws IOException {
+    int chunkSize = 256 * 1024;
+    WriteChannel writer = Mockito.mock(WriteChannel.class);
+    when(writer.write(any(ByteBuffer.class)))
+        .thenThrow(new StorageException(500, "Backend failure"));
+    GcsUtil gcsUtil = gcsUtilWithV2Storage(storageWritingTo(writer));
+    CreateOptions opts =
+        CreateOptions.builder()
+            .setExpectFileToNotExist(true)
+            .setUploadBufferSizeBytes(chunkSize)
+            .build();
+    WritableByteChannel ch =
+        gcsUtil.create(GcsPath.fromComponents("testbucket", "async-fail"), opts);
+    // First full chunk submits asynchronously (or fails synchronously if permits exhausted).
+    byte[] chunk = new byte[chunkSize];
+    ch.write(ByteBuffer.wrap(chunk));
+    assertThrows(IOException.class, ch::close);
+    assertFalse(ch.isOpen());
+    verify(writer, never()).close();
+  }
+
+  @Test
+  public void testSeekableChannelInPlaceForwardSkip() throws IOException {
+    final int totalSize = 6 * 1024 * 1024;
+    final byte[] data = new byte[totalSize];
+    for (int i = 0; i < totalSize; i++) {
+      data[i] = (byte) ((i * 31 + 7) & 0xFF);
+    }
+    final int[] cursor = {0};
+    final int[] seekCount = {0};
+    com.google.cloud.ReadChannel reader = Mockito.mock(com.google.cloud.ReadChannel.class);
+    when(reader.isOpen()).thenReturn(true);
+    when(reader.read(any(ByteBuffer.class)))
+        .thenAnswer(
+            inv -> {
+              ByteBuffer dst = inv.getArgument(0);
+              if (cursor[0] >= totalSize) {
+                return -1;
+              }
+              int n = Math.min(dst.remaining(), totalSize - cursor[0]);
+              dst.put(data, cursor[0], n);
+              cursor[0] += n;
+              return n;
+            });
+    Mockito.doAnswer(
+            inv -> {
+              long pos = inv.getArgument(0);
+              cursor[0] = (int) pos;
+              seekCount[0]++;
+              return null;
+            })
+        .when(reader)
+        .seek(Mockito.anyLong());
+
+    GcsUtilV2.GcsSeekableByteChannel ch = new GcsUtilV2.GcsSeekableByteChannel(reader, totalSize);
+
+    // 1. Initial seek before any read must call reader.seek() (no wasted download from 0).
+    ch.position(1024);
+    assertEquals(1, seekCount[0]);
+    assertEquals(1024L, ch.position());
+
+    // 2. Read opens the stream.
+    ByteBuffer buf = ByteBuffer.allocate(16);
+    assertEquals(16, ch.read(buf));
+    org.junit.Assert.assertArrayEquals(
+        java.util.Arrays.copyOfRange(data, 1024, 1040), buf.array());
+    assertEquals(1040L, ch.position());
+
+    // 3. No-op seek does not call reader.seek().
+    ch.position(1040);
+    assertEquals(1, seekCount[0]);
+
+    // 4. Small forward seek (<= 2 MiB) skips in place without calling reader.seek().
+    long target = 1040 + 300 * 1024;
+    ch.position(target);
+    assertEquals(1, seekCount[0]);
+    assertEquals(target, ch.position());
+    buf.clear();
+    assertEquals(16, ch.read(buf));
+    org.junit.Assert.assertArrayEquals(
+        java.util.Arrays.copyOfRange(data, (int) target, (int) target + 16), buf.array());
+
+    // 5. Large forward seek (> 2 MiB) calls reader.seek().
+    long farTarget = ch.position() + 2 * 1024 * 1024 + 1;
+    ch.position(farTarget);
+    assertEquals(2, seekCount[0]);
+    assertEquals(farTarget, ch.position());
+
+    // 6. Forward seek immediately after reader.seek() (stream not yet reopened) calls seek().
+    ch.position(farTarget + 100);
+    assertEquals(3, seekCount[0]);
+
+    // 7. Backward seek after read calls reader.seek().
+    buf.clear();
+    assertEquals(16, ch.read(buf));
+    ch.position(100);
+    assertEquals(4, seekCount[0]);
+    assertEquals(100L, ch.position());
+
+    // 8. Seek to EOF (>= size) calls reader.seek() rather than draining.
+    buf.clear();
+    assertEquals(16, ch.read(buf));
+    ch.position(totalSize);
+    assertEquals(5, seekCount[0]);
+  }
+
+  @Test
+  public void testSeekableChannelAsyncReadAhead() throws Exception {
+    final int totalSize = 7 * 1024 * 1024 + 12345;
+    final byte[] data = new byte[totalSize];
+    for (int i = 0; i < totalSize; i++) {
+      data[i] = (byte) ((i * 17 + 13) & 0xFF);
+    }
+    final int[] cursor = {0};
+    final int[] seekCount = {0};
+    final java.util.concurrent.atomic.AtomicInteger bgReads =
+        new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicBoolean failNextRead =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    final Thread testThread = Thread.currentThread();
+    com.google.cloud.ReadChannel reader = Mockito.mock(com.google.cloud.ReadChannel.class);
+    when(reader.isOpen()).thenReturn(true);
+    when(reader.read(any(ByteBuffer.class)))
+        .thenAnswer(
+            inv -> {
+              if (Thread.currentThread() != testThread) {
+                bgReads.incrementAndGet();
+              }
+              if (failNextRead.compareAndSet(true, false)) {
+                throw new IOException("simulated GCS read failure");
+              }
+              ByteBuffer dst = inv.getArgument(0);
+              if (cursor[0] >= totalSize) {
+                return -1;
+              }
+              int n = Math.min(dst.remaining(), totalSize - cursor[0]);
+              dst.put(data, cursor[0], n);
+              cursor[0] += n;
+              return n;
+            });
+    Mockito.doAnswer(
+            inv -> {
+              long pos = inv.getArgument(0);
+              cursor[0] = (int) pos;
+              seekCount[0]++;
+              return null;
+            })
+        .when(reader)
+        .seek(Mockito.anyLong());
+
+    int initialPermits = GcsUtilV2.ASYNC_READ_MEMORY_MIB_PERMITS.availablePermits();
+
+    // 1. Sequential read across entire file matches byte-for-byte and triggers background reads.
+    try (GcsUtilV2.GcsSeekableByteChannel ch =
+        new GcsUtilV2.GcsSeekableByteChannel(reader, totalSize)) {
+      byte[] out = new byte[totalSize];
+      int off = 0;
+      ByteBuffer chunk = ByteBuffer.allocate(64 * 1024);
+      while (true) {
+        chunk.clear();
+        int n = ch.read(chunk);
+        if (n < 0) {
+          break;
+        }
+        System.arraycopy(chunk.array(), 0, out, off, n);
+        off += n;
+      }
+      assertEquals(totalSize, off);
+      org.junit.Assert.assertArrayEquals(data, out);
+      org.junit.Assert.assertTrue(
+          "Expected background read-ahead reads, got " + bgReads.get(), bgReads.get() >= 2);
+      assertEquals(0, seekCount[0]);
+    }
+    assertEquals(initialPermits, GcsUtilV2.ASYNC_READ_MEMORY_MIB_PERMITS.availablePermits());
+
+    // 2. Small forward seek landing inside prefetched buffer, plus backward seek, plus large read.
+    cursor[0] = 0;
+    seekCount[0] = 0;
+    try (GcsUtilV2.GcsSeekableByteChannel ch =
+        new GcsUtilV2.GcsSeekableByteChannel(reader, totalSize)) {
+      // Trigger read-ahead (256 KiB read -> kicks off 2 MiB prefetch starting at 256 KiB).
+      ByteBuffer first = ByteBuffer.allocate(GcsUtilV2.ASYNC_READ_AHEAD_TRIGGER_BYTES);
+      assertEquals(first.capacity(), ch.read(first));
+      // Read 16 bytes from the prefetched buffer (promotes it to curBuf, starts next prefetch).
+      ByteBuffer tiny = ByteBuffer.allocate(16);
+      assertEquals(16, ch.read(tiny));
+      org.junit.Assert.assertArrayEquals(
+          java.util.Arrays.copyOfRange(data, 256 * 1024, 256 * 1024 + 16), tiny.array());
+
+      // Seek forward inside curBuf (no reader.seek).
+      long inBufPos = 256 * 1024 + 500 * 1024;
+      ch.position(inBufPos);
+      assertEquals(0, seekCount[0]);
+      tiny.clear();
+      assertEquals(16, ch.read(tiny));
+      org.junit.Assert.assertArrayEquals(
+          java.util.Arrays.copyOfRange(data, (int) inBufPos, (int) inBufPos + 16), tiny.array());
+
+      // Seek forward into nextFuture (no reader.seek).
+      long inNextPos = 256 * 1024 + 2 * 1024 * 1024 + 100 * 1024;
+      ch.position(inNextPos);
+      assertEquals(0, seekCount[0]);
+      tiny.clear();
+      assertEquals(16, ch.read(tiny));
+      org.junit.Assert.assertArrayEquals(
+          java.util.Arrays.copyOfRange(data, (int) inNextPos, (int) inNextPos + 16), tiny.array());
+
+      // Backward seek discards buffers and calls reader.seek.
+      ch.position(1024);
+      assertEquals(1, seekCount[0]);
+      ByteBuffer big = ByteBuffer.allocate(3 * 1024 * 1024);
+      assertEquals(big.capacity(), ch.read(big));
+      org.junit.Assert.assertArrayEquals(
+          java.util.Arrays.copyOfRange(data, 1024, 1024 + big.capacity()), big.array());
+    }
+    assertEquals(initialPermits, GcsUtilV2.ASYNC_READ_MEMORY_MIB_PERMITS.availablePermits());
+
+    // 3. Error in background prefetch surfaces on the read that consumes it and releases permits.
+    cursor[0] = 0;
+    try (GcsUtilV2.GcsSeekableByteChannel ch =
+        new GcsUtilV2.GcsSeekableByteChannel(reader, totalSize)) {
+      ByteBuffer first = ByteBuffer.allocate(GcsUtilV2.ASYNC_READ_AHEAD_TRIGGER_BYTES - 16);
+      assertEquals(first.capacity(), ch.read(first));
+      ByteBuffer trigger = ByteBuffer.allocate(16);
+      assertEquals(16, ch.read(trigger));
+      // Drain the first prefetched 2 MiB buffer so the next read triggers a second prefetch.
+      ByteBuffer drain = ByteBuffer.allocate(2 * 1024 * 1024);
+      failNextRead.set(true);
+      try {
+        while (ch.read(drain) > 0) {
+          drain.clear();
+        }
+        org.junit.Assert.fail("Expected IOException from simulated GCS read failure");
+      } catch (IOException expected) {
+        assertEquals("simulated GCS read failure", expected.getMessage());
+      }
+    }
+    assertEquals(initialPermits, GcsUtilV2.ASYNC_READ_MEMORY_MIB_PERMITS.availablePermits());
+  }
+
+  @Test
+  public void testSeekableChannelParallelRangeRead() throws Exception {
+    int totalSize = 20 * 1024 * 1024 + 137; // > 16 MiB -> 3 parallel 6+ MiB slices
+    byte[] data = new byte[totalSize];
+    for (int i = 0; i < totalSize; i++) {
+      data[i] = (byte) ((i * 31 + 7) & 0xFF);
+    }
+    java.util.concurrent.atomic.AtomicInteger openedReaders =
+        new java.util.concurrent.atomic.AtomicInteger();
+    java.util.function.Supplier<com.google.cloud.ReadChannel> factory =
+        () -> {
+          openedReaders.incrementAndGet();
+          return new com.google.cloud.ReadChannel() {
+            private long pos = 0;
+            private long lim = totalSize;
+            private boolean open = true;
+
+            @Override
+            public void close() {
+              open = false;
+            }
+
+            @Override
+            public boolean isOpen() {
+              return open;
+            }
+
+            @Override
+            public void seek(long position) {
+              this.pos = position;
+            }
+
+            @Override
+            public void setChunkSize(int chunkSize) {}
+
+            @Override
+            public com.google.cloud.ReadChannel limit(long newLimit) {
+              this.lim = Math.min(newLimit, totalSize);
+              return this;
+            }
+
+            @Override
+            public long limit() {
+              return lim;
+            }
+
+            @Override
+            public com.google.cloud.RestorableState<com.google.cloud.ReadChannel> capture() {
+              throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int read(ByteBuffer dst) {
+              if (pos >= lim) {
+                return -1;
+              }
+              int n = (int) Math.min(dst.remaining(), lim - pos);
+              dst.put(data, (int) pos, n);
+              pos += n;
+              return n;
+            }
+          };
+        };
+
+    int initialParallelPermits = GcsUtilV2.PARALLEL_READ_CONCURRENCY.availablePermits();
+    com.google.cloud.ReadChannel primary = factory.get();
+    openedReaders.set(0);
+    try (GcsUtilV2.GcsSeekableByteChannel ch =
+        new GcsUtilV2.GcsSeekableByteChannel(primary, totalSize, factory)) {
+      byte[] out = new byte[totalSize];
+      ByteBuffer dst = ByteBuffer.wrap(out);
+      assertEquals(totalSize, ch.read(dst));
+      assertEquals(totalSize, ch.position());
+      assertEquals(3, openedReaders.get());
+      org.junit.Assert.assertArrayEquals(data, out);
+      // Subsequent read sees EOF cleanly.
+      assertEquals(-1, ch.read(ByteBuffer.allocate(16)));
+    }
+    assertEquals(initialParallelPermits, GcsUtilV2.PARALLEL_READ_CONCURRENCY.availablePermits());
   }
 }

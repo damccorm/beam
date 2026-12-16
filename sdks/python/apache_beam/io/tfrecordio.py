@@ -150,7 +150,6 @@ class _TFRecordUtil(object):
   """
   _LEN_STRUCT = struct.Struct('<Q')
   _CRC_STRUCT = struct.Struct('<I')
-  _HEADER_STRUCT = struct.Struct('<QI')
 
   @classmethod
   def _masked_crc32c(cls, value, crc32c_fn=_default_crc32c_fn):
@@ -182,16 +181,14 @@ class _TFRecordUtil(object):
       file_handle: The file to write to.
       value: A bytes object representing content of the record.
     """
-    crc_fn = _default_crc32c_fn.fn or _resolve_crc32c_fn()
-    n = len(value)
-    encoded_length = cls._LEN_STRUCT.pack(n)
-    len_crc = crc_fn(encoded_length)
-    len_mask = (((len_crc >> 15) | (len_crc << 17)) + 0xa282ead8) & 0xffffffff
-    data_crc = crc_fn(value)
-    data_mask = (((data_crc >> 15) | (data_crc << 17)) + 0xa282ead8) & 0xffffffff
+    encoded_length = cls._LEN_STRUCT.pack(len(value))
     file_handle.write(
-        cls._HEADER_STRUCT.pack(n, len_mask) + value +
-        cls._CRC_STRUCT.pack(data_mask))
+        b''.join([
+            encoded_length,
+            cls._CRC_STRUCT.pack(cls._masked_crc32c(encoded_length)),
+            value,
+            cls._CRC_STRUCT.pack(cls._masked_crc32c(value))
+        ]))
 
   @classmethod
   def read_record(cls, file_handle):
@@ -204,7 +201,6 @@ class _TFRecordUtil(object):
     Raises:
       ValueError: If file appears to not be a valid TFRecords file.
     """
-    crc_fn = _default_crc32c_fn.fn or _resolve_crc32c_fn()
     buf_length_expected = 12
     buf = file_handle.read(buf_length_expected)
     if not buf:
@@ -215,10 +211,8 @@ class _TFRecordUtil(object):
       raise ValueError(
           'Not a valid TFRecord. Fewer than %d bytes: %s' %
           (buf_length_expected, codecs.encode(buf, 'hex')))
-    length, length_mask_expected = cls._HEADER_STRUCT.unpack(buf)
-    len_crc = crc_fn(buf[:8])
-    length_mask_actual = (
-        ((len_crc >> 15) | (len_crc << 17)) + 0xa282ead8) & 0xffffffff
+    length, length_mask_expected = struct.unpack('<QI', buf)
+    length_mask_actual = cls._masked_crc32c(buf[:8])
     if length_mask_actual != length_mask_expected:
       raise ValueError(
           'Not a valid TFRecord. Mismatch of length mask: %s' %
@@ -233,9 +227,7 @@ class _TFRecordUtil(object):
           (buf_length_expected, codecs.encode(buf, 'hex')))
     data = buf[:-4]
     data_mask_expected, = cls._CRC_STRUCT.unpack_from(buf, length)
-    data_crc = crc_fn(data)
-    data_mask_actual = (
-        ((data_crc >> 15) | (data_crc << 17)) + 0xa282ead8) & 0xffffffff
+    data_mask_actual = cls._masked_crc32c(data)
     if data_mask_actual != data_mask_expected:
       raise ValueError(
           'Not a valid TFRecord. Mismatch of data mask: %s' %
@@ -270,7 +262,7 @@ class _TFRecordSource(FileBasedSource):
       raise RuntimeError('Unable to claim position: %s' % current_offset)
 
     crc_fn = _resolve_crc32c_fn()
-    unpack_header = _TFRecordUtil._HEADER_STRUCT.unpack_from
+    unpack_header = struct.Struct('<QI').unpack_from
     unpack_crc = _TFRecordUtil._CRC_STRUCT.unpack_from
     is_bytes_coder = type(self._coder) is coders.BytesCoder
     decode = None if is_bytes_coder else self._coder.decode

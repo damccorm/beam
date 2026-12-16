@@ -1544,9 +1544,12 @@ class _ReadReadRowsResponsesWithFastAvro():
         avro_rows = resp.avro_rows
         raw = avro_rows.serialized_binary_rows
         row_count = getattr(avro_rows, 'row_count', 0)
+        if not isinstance(row_count, int) or row_count <= 0:
+          row_count = getattr(resp, 'row_count', 0)
+        if not isinstance(row_count, int) or row_count <= 0:
+          row_count = -1
         if raw:
-          yield from decode_records(
-              raw, fast_spec, row_count if row_count > 0 else -1)
+          yield from decode_records(raw, fast_spec, row_count)
         resp = next(self.read_rows_iterator, None)
         self.read_rows_response = resp
       return

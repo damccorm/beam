@@ -33,7 +33,6 @@ import decimal
 import io
 import json
 import logging
-import math
 import os
 import re
 import sys
@@ -244,85 +243,6 @@ class ExportCompression(object):
   DEFLATE = 'DEFLATE'
   SNAPPY = 'SNAPPY'
   NONE = 'NONE'
-
-
-_JSON_DIRECT_TYPES = (str, int, bool, type(None))
-_ISFINITE = math.isfinite
-
-
-def _is_json_native(val):
-  t = type(val)
-  if t in _JSON_DIRECT_TYPES:
-    return True
-  if t is float:
-    return _ISFINITE(val)
-  if t is dict:
-    for k, v in val.items():
-      if type(k) is not str:
-        return False
-      vt = type(v)
-      if vt in _JSON_DIRECT_TYPES:
-        continue
-      if vt is float:
-        if not _ISFINITE(v):
-          return False
-        continue
-      if not _is_json_native(v):
-        return False
-    return True
-  if t is list:
-    for item in val:
-      it = type(item)
-      if it in _JSON_DIRECT_TYPES:
-        continue
-      if it is float:
-        if not _ISFINITE(item):
-          return False
-        continue
-      if not _is_json_native(item):
-        return False
-    return True
-  return False
-
-
-def _sanitize_bq_json_value(val):
-  """Converts non-JSON-native values (bytes, Decimal, datetime/date/time,
-  non-finite floats) using ``default_encoder`` semantics while returning
-  already-JSON-native dicts/lists untouched with zero allocations."""
-  t = type(val)
-  if t in _JSON_DIRECT_TYPES:
-    return val
-  if t is float:
-    return val if _ISFINITE(val) else None
-  if t is dict:
-    if _is_json_native(val):
-      return val
-    return {
-        (k if type(k) is str else str(k)): _sanitize_bq_json_value(v)
-        for k, v in val.items()
-    }
-  if t is list:
-    if _is_json_native(val):
-      return val
-    return [_sanitize_bq_json_value(item) for item in val]
-  if t is tuple:
-    return [_sanitize_bq_json_value(item) for item in val]
-  if t is bytes:
-    return val.decode('utf-8')
-  if t is decimal.Decimal:
-    return str(val)
-  if isinstance(val, datetime.datetime):
-    return val.isoformat()
-  if isinstance(val, (datetime.date, datetime.time)):
-    return str(val)
-  if isinstance(val, dict):
-    return {
-        (k if type(k) is str else str(k)): _sanitize_bq_json_value(v)
-        for k, v in val.items()
-    }
-  if isinstance(val, (list, tuple)):
-    return [_sanitize_bq_json_value(item) for item in val]
-  return default_encoder(val)
 
 
 def default_encoder(obj):
@@ -1664,7 +1584,10 @@ class BigQueryWrapper(object):
     # TODO(silviuc): Must add support to writing TableRow's instead of dicts.
     if not insert_ids:
       insert_ids = [str(self.unique_row_id) for _ in rows]
-    rows = [_sanitize_bq_json_value(r) for r in rows]
+    rows = [
+        fast_json_loads(fast_json_dumps(r, default=default_encoder))
+        for r in rows
+    ]
 
     result, errors = self._insert_all_rows(
         project_id, dataset_id, table_id, rows, insert_ids,

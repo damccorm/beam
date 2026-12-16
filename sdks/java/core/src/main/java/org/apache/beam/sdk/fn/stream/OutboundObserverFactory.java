@@ -64,26 +64,11 @@ public abstract class OutboundObserverFactory {
    */
   public static OutboundObserverFactory clientDirectWithMaxMessagesBeforeCheck(
       int maxMessagesBeforeCheck) {
-    return clientDirectWithMaxMessagesAndBytesBeforeCheck(maxMessagesBeforeCheck, 0);
-  }
-
-  /**
-   * Like {@link #clientDirectWithMaxMessagesBeforeCheck}, additionally allowing protobuf {@code
-   * MessageLite} payloads to coalesce {@code isReady()} checks up to {@code maxBytesBeforeCheck}
-   * serialized bytes (capped at {@link DirectStreamObserver#DEFAULT_MAX_MESSAGES_BEFORE_CHECK}
-   * messages).
-   */
-  public static OutboundObserverFactory clientDirectWithMaxMessagesAndBytesBeforeCheck(
-      int maxMessagesBeforeCheck, int maxBytesBeforeCheck) {
     checkArgument(
         maxMessagesBeforeCheck >= 0,
         "maxMessagesBeforeCheck must be non-negative: %s",
         maxMessagesBeforeCheck);
-    checkArgument(
-        maxBytesBeforeCheck >= 0,
-        "maxBytesBeforeCheck must be non-negative: %s",
-        maxBytesBeforeCheck);
-    return new DirectClient(maxMessagesBeforeCheck, maxBytesBeforeCheck);
+    return new DirectClient(maxMessagesBeforeCheck);
   }
 
   /** Like {@link #clientDirect} but for server-side RPCs. */
@@ -118,11 +103,9 @@ public abstract class OutboundObserverFactory {
 
   private static class DirectClient extends OutboundObserverFactory {
     private final int maxMessagesBeforeCheck;
-    private final int maxBytesBeforeCheck;
 
-    private DirectClient(int maxMessagesBeforeCheck, int maxBytesBeforeCheck) {
+    private DirectClient(int maxMessagesBeforeCheck) {
       this.maxMessagesBeforeCheck = maxMessagesBeforeCheck;
-      this.maxBytesBeforeCheck = maxBytesBeforeCheck;
     }
 
     @Override
@@ -136,8 +119,7 @@ public abstract class OutboundObserverFactory {
       CallStreamObserver<RespT> outboundObserver =
           (CallStreamObserver<RespT>)
               baseOutboundObserverFactory.outboundObserverFor(inboundObserver);
-      return new DirectStreamObserver<>(
-          phaser, outboundObserver, maxMessagesBeforeCheck, maxBytesBeforeCheck);
+      return new DirectStreamObserver<>(phaser, outboundObserver, maxMessagesBeforeCheck);
     }
   }
 

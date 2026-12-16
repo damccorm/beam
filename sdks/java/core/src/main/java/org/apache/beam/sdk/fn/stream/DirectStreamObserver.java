@@ -24,7 +24,6 @@ import java.util.concurrent.Phaser;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.annotation.concurrent.ThreadSafe;
-import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.MessageLite;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.CallStreamObserver;
 import org.apache.beam.vendor.grpc.v1p69p0.io.grpc.stub.StreamObserver;
 import org.slf4j.Logger;
@@ -56,47 +55,22 @@ public final class DirectStreamObserver<T> implements StreamObserver<T> {
    */
   private final int maxMessagesBeforeCheck;
 
-  /**
-   * Optional serialized-byte budget (for {@link MessageLite} payloads) before invoking {@code
-   * isReady()}. When {@code > 0}, {@link MessageLite} messages skip {@code isReady()} until either
-   * accumulated serialized bytes (including the pending message) reach this budget or {@link
-   * #DEFAULT_MAX_MESSAGES_BEFORE_CHECK} messages have been sent, bounding overshoot past the
-   * channel's {@code onReadyThreshold} while avoiding per-message {@code onReadyLock} contention on
-   * tiny control/data messages. Non-{@link MessageLite} values fall back to {@link
-   * #maxMessagesBeforeCheck}.
-   */
-  private final int maxBytesBeforeCheck;
-
   private final Object lock = new Object();
   private int numMessages;
-  private long bytesSinceCheck;
 
   public DirectStreamObserver(Phaser phaser, CallStreamObserver<T> outboundObserver) {
-    this(phaser, outboundObserver, DEFAULT_MAX_MESSAGES_BEFORE_CHECK, 0);
+    this(phaser, outboundObserver, DEFAULT_MAX_MESSAGES_BEFORE_CHECK);
   }
 
   DirectStreamObserver(
       Phaser phaser, CallStreamObserver<T> outboundObserver, int maxMessagesBeforeCheck) {
-    this(phaser, outboundObserver, maxMessagesBeforeCheck, 0);
-  }
-
-  DirectStreamObserver(
-      Phaser phaser,
-      CallStreamObserver<T> outboundObserver,
-      int maxMessagesBeforeCheck,
-      int maxBytesBeforeCheck) {
     checkArgument(
         maxMessagesBeforeCheck >= 0,
         "maxMessagesBeforeCheck must be non-negative: %s",
         maxMessagesBeforeCheck);
-    checkArgument(
-        maxBytesBeforeCheck >= 0,
-        "maxBytesBeforeCheck must be non-negative: %s",
-        maxBytesBeforeCheck);
     this.phaser = phaser;
     this.outboundObserver = outboundObserver;
     this.maxMessagesBeforeCheck = maxMessagesBeforeCheck;
-    this.maxBytesBeforeCheck = maxBytesBeforeCheck;
   }
 
   @VisibleForTesting
@@ -104,27 +78,11 @@ public final class DirectStreamObserver<T> implements StreamObserver<T> {
     return maxMessagesBeforeCheck;
   }
 
-  @VisibleForTesting
-  public int getMaxBytesBeforeCheck() {
-    return maxBytesBeforeCheck;
-  }
-
   @Override
   public void onNext(T value) {
-    // Compute protobuf serialized size outside the lock (also warms memoizedSize for gRPC framing).
-    int msgBytes =
-        maxBytesBeforeCheck > 0 && value instanceof MessageLite
-            ? ((MessageLite) value).getSerializedSize()
-            : -1;
     synchronized (lock) {
-      boolean shouldCheck =
-          msgBytes >= 0
-              ? numMessages >= DEFAULT_MAX_MESSAGES_BEFORE_CHECK
-                  || bytesSinceCheck + msgBytes >= maxBytesBeforeCheck
-              : numMessages >= maxMessagesBeforeCheck;
-      if (shouldCheck) {
+      if (numMessages >= maxMessagesBeforeCheck) {
         numMessages = 0;
-        bytesSinceCheck = 0L;
         int waitSeconds = 1;
         int totalSecondsWaited = 0;
         int phase = phaser.getPhase();
@@ -169,9 +127,6 @@ public final class DirectStreamObserver<T> implements StreamObserver<T> {
       }
       outboundObserver.onNext(value);
       numMessages += 1;
-      if (msgBytes >= 0) {
-        bytesSinceCheck += msgBytes;
-      }
     }
   }
 

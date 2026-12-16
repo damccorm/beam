@@ -314,49 +314,4 @@ public class DirectStreamObserverTest {
       prefixesIndex[prefix] += 1;
     }
   }
-
-  @Test
-  public void testByteBudgetedIsReadyCheck() {
-    AtomicInteger isReadyCalls = new AtomicInteger();
-    AtomicInteger sent = new AtomicInteger();
-    DirectStreamObserver<org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.BytesValue>
-        observer =
-            new DirectStreamObserver<>(
-                new AdvancingPhaser(1),
-                TestStreams.withOnNext(
-                        (org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.BytesValue v) ->
-                            sent.incrementAndGet())
-                    .withIsReady(
-                        () -> {
-                          isReadyCalls.incrementAndGet();
-                          return true;
-                        })
-                    .build(),
-                0,
-                100);
-    // Small message: ~12 serialized bytes (tag + len + 10 bytes).
-    org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.BytesValue small =
-        org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.BytesValue.of(
-            org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString.copyFrom(
-                new byte[10]));
-    int smallSize = small.getSerializedSize();
-    assertEquals(12, smallSize);
-    // 8 * 12 = 96 < 100 -> 0 checks; 9th (96 + 12 = 108 >= 100) -> 1 check, resets then adds 12.
-    for (int i = 0; i < 8; i++) {
-      observer.onNext(small);
-    }
-    assertEquals(0, isReadyCalls.get());
-    observer.onNext(small);
-    assertEquals(1, isReadyCalls.get());
-    // Large message (>= 100 bytes) checks before sending AND causes the next message to check too.
-    org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.BytesValue large =
-        org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.BytesValue.of(
-            org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString.copyFrom(
-                new byte[120]));
-    observer.onNext(large);
-    assertEquals(2, isReadyCalls.get());
-    observer.onNext(small);
-    assertEquals(3, isReadyCalls.get());
-    assertEquals(11, sent.get());
-  }
 }

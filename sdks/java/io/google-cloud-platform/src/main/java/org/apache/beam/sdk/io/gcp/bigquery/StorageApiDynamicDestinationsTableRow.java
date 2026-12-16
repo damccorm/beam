@@ -195,7 +195,7 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
     final TableRowToStorageApiProto.SchemaInformation schemaInformation;
     final Descriptor descriptor;
     final @Nullable Descriptor cdcDescriptor;
-    final StorageApiDirectProtoSerializer.CompiledTableRowSerializer directSerializer;
+    final StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer directSerializer;
     final StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer directCdcSerializer;
 
     TableRowConverter(
@@ -251,17 +251,20 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(
               protoTableSchema, !autoSchemaUpdates, false);
-      boolean ignoreUnknown = ignoreUnknownValues || autoSchemaUpdates;
       this.directSerializer =
-          StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
-              schemaInformation, descriptor, ignoreUnknown, autoSchemaUpdates);
+          autoSchemaUpdates
+              ? null
+              : StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
+                  schemaInformation, descriptor, ignoreUnknownValues, false);
       if (usesCdc) {
         cdcDescriptor =
             TableRowToStorageApiProto.getDescriptorFromTableSchema(
                 protoTableSchema, !autoSchemaUpdates, true);
         this.directCdcSerializer =
-            StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
-                schemaInformation, cdcDescriptor, ignoreUnknown, autoSchemaUpdates);
+            autoSchemaUpdates
+                ? null
+                : StorageApiDirectProtoSerializer.CompiledTableRowSerializer.compile(
+                    schemaInformation, cdcDescriptor, ignoreUnknownValues, false);
       } else {
         cdcDescriptor = null;
         this.directCdcSerializer = null;
@@ -327,18 +330,21 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
       String changeType = null;
       String changeSequenceNum = null;
       Descriptor descriptorToUse = descriptor;
-      StorageApiDirectProtoSerializer.CompiledTableRowSerializer serializerToUse = directSerializer;
+      StorageApiDirectProtoSerializer.@Nullable CompiledTableRowSerializer serializerToUse =
+          directSerializer;
       if (rowMutationInformation != null) {
         changeType = rowMutationInformation.getMutationType().toString();
         changeSequenceNum = rowMutationInformation.getChangeSequenceNumber();
         descriptorToUse = Preconditions.checkStateNotNull(cdcDescriptor);
-        serializerToUse = Preconditions.checkStateNotNull(directCdcSerializer);
+        serializerToUse = directCdcSerializer;
       }
-      // Fast path: direct CodedOutputStream serialization when autoSchemaUpdates is off,
+      // Fast path: direct ProtoWireBuffer serialization when autoSchemaUpdates is off,
       // ErrorCollector is DONT_COLLECT, and the TableRow uses map representation (not cell list f).
-      if (!autoSchemaUpdates
+      if (serializerToUse != null
           && collectedExceptions == TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT
-          && tableRow.getF() == null) {
+          && (tableRow.getClass() == TableRow.class
+              ? tableRow.getF() == null
+              : !(tableRow.get("f") instanceof java.util.List))) {
         try {
           byte[] payloadBytes = serializerToUse.serialize(tableRow, changeType, changeSequenceNum);
           return StorageApiWritePayload.of(
@@ -348,8 +354,8 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
               timestamp,
               schemaHash);
         } catch (StorageApiDirectProtoSerializer.FallbackToDynamicMessageException fallback) {
-          // Nested list-style TableRow inside a struct or case-colliding keys: fall through to
-          // general DynamicMessage path.
+          // Rare edge case (e.g. nested list-style TableRow inside a struct or duplicate
+          // case-colliding keys): fall through to general DynamicMessage path.
         }
       }
       // If autoSchemaUpdates==true, then we allow unknown values at this step and insert them into

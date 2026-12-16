@@ -159,15 +159,10 @@ public abstract class HarnessStreamFactories {
     }
     if (outboundBufferSizeBytes > 0) {
       int onReadyThresholdBytes = clampOnReadyThresholdBytes(outboundBufferSizeBytes);
-      // Coalesce isReady() checks for tiny protobuf messages up to min(256 KiB, threshold / 16)
-      // so overshoot past onReadyThreshold stays <= 6.25% (<= 1.25% at the 20 MiB control default)
-      // while avoiding per-message onReadyLock contention with the Netty event loop.
-      int maxBytesBeforeCheck = Math.min(256 * 1024, onReadyThresholdBytes / 16);
       return StreamFactory.create(
           baseChannelFactory.withInterceptors(
               ImmutableList.of(new OnReadyThresholdInterceptor(onReadyThresholdBytes))),
-          OutboundObserverFactory.clientDirectWithMaxMessagesAndBytesBeforeCheck(
-              0, maxBytesBeforeCheck));
+          OutboundObserverFactory.clientDirectWithMaxMessagesBeforeCheck(0));
     }
     return StreamFactory.create(baseChannelFactory, OutboundObserverFactory.clientDirect());
   }

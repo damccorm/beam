@@ -78,7 +78,8 @@ class BigQueryAvroUtils {
       new Conversions.DecimalConversion();
   // Keep TableRow's default ArrayMap (pre-sized via ensureCapacity + O(1) add for unique schema
   // keys) up to 15 fields: avoids LinkedHashMap + Node[] + Entry allocations and hits Data.clone /
-  // Data.deepCopy's dedicated ArrayMap fast path (no reflective Types.newInstance or HashMap.putVal).
+  // Data.deepCopy's dedicated ArrayMap fast path (no reflective Types.newInstance or
+  // HashMap.putVal).
   private static final int LINKED_HASH_MAP_THRESHOLD = 16;
   private static final VarHandle LONG_LE =
       MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
@@ -851,15 +852,15 @@ class BigQueryAvroUtils {
             for (int i = 0; i < types.size(); i++) {
               branches[i] = compile(types.get(i), nextStrCacheId);
             }
-            return new DirectNodeSpec(OP_UNION_GENERAL, schema, null, null, 0, null, null, branches);
+            return new DirectNodeSpec(
+                OP_UNION_GENERAL, schema, null, null, 0, null, null, branches);
           }
         default:
           throw new UnsupportedOperationException("Unexpected Avro schema type: " + type);
       }
     }
 
-    @Nullable
-    Object readValue(Decoder in, ReadScratch scratch) throws IOException {
+    @Nullable Object readValue(Decoder in, ReadScratch scratch) throws IOException {
       switch (op) {
         case OP_NULL:
           in.readNull();
@@ -1131,8 +1132,7 @@ class BigQueryAvroUtils {
 
   @FunctionalInterface
   private interface CellConverter {
-    @Nullable
-    Object convert(@Nullable Object value);
+    @Nullable Object convert(@Nullable Object value);
   }
 
   private static final class CompiledRecordConverter {

@@ -1315,10 +1315,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
                 .setErrors(Collections.singletonList(new ErrorProto().setReason("stopped"))));
 
     private static final Cache<String, InsertAllCoalescer> INSERT_ALL_COALESCERS =
-        CacheBuilder.newBuilder()
-            .maximumSize(1024)
-            .expireAfterAccess(10, TimeUnit.MINUTES)
-            .build();
+        CacheBuilder.newBuilder().maximumSize(1024).expireAfterAccess(10, TimeUnit.MINUTES).build();
 
     private static InsertAllCoalescer getInsertAllCoalescer(
         TableReference ref,
@@ -1399,8 +1396,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
        * Enqueues {@code callable} for coalescing, or returns {@code null} if the caller should run
        * it directly (idle stream or already at/above batch limits).
        */
-      @Nullable
-      Future<List<InsertErrors>> trySubmit(InsertBatchofRowsCallable callable) {
+      @Nullable Future<List<InsertErrors>> trySubmit(InsertBatchofRowsCallable callable) {
         int rowCount = callable.rows.size();
         long rowBytes = callable.estimatedBatchBytes;
         if (rowCount <= 0 || rowCount >= maxRows || rowBytes >= maxBytes) {
@@ -1525,11 +1521,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
         long throttle = sharedThrottle.get();
         if (throttle > 0L) {
           for (int i = 0; i < n; i++) {
-            batch
-                .get(i)
-                .callable
-                .maxThrottlingMsec
-                .getAndUpdate(cur -> Math.max(cur, throttle));
+            batch.get(i).callable.maxThrottlingMsec.getAndUpdate(cur -> Math.max(cur, throttle));
           }
         }
         if (errors == null || errors.isEmpty()) {
@@ -1564,9 +1556,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
             perCaller.set(owner, list);
           }
           list.add(
-              new InsertErrors()
-                  .setIndex((long) (idx - starts[owner]))
-                  .setErrors(err.getErrors()));
+              new InsertErrors().setIndex((long) (idx - starts[owner])).setErrors(err.getErrors()));
         }
         for (int i = 0; i < n; i++) {
           batch.get(i).future.complete(perCaller.get(i));

@@ -534,10 +534,7 @@ public class PubsubIO {
     public String asPath() {
       String p = cachedPath;
       if (p == null) {
-        p =
-            (type == PubsubTopic.Type.NORMAL)
-                ? "projects/" + project + "/topics/" + topic
-                : topic;
+        p = (type == PubsubTopic.Type.NORMAL) ? "projects/" + project + "/topics/" + topic : topic;
         cachedPath = p;
       }
       return p;

@@ -442,9 +442,10 @@ class SdkWorkerTest(unittest.TestCase):
     mock_bp = mock.MagicMock()
     mock_bp.process_bundle.return_value = ([], False)
     mock_bp.monitoring_infos.return_value = [sample_mi]
-    mock_bp.monitoring_data.side_effect = lambda cache: {
-        expected_sid: sample_mi.payload
-    }
+    mock_bp.monitoring_data.side_effect = (
+        lambda cache, out=None, is_final=True: (
+            out.update({expected_sid: sample_mi.payload}) or out
+            if out is not None else {expected_sid: sample_mi.payload}))
     mock_bp.consuming_received_data = True
     mock_bp.state_handler.process_instruction_id.return_value = (
         contextlib.nullcontext())
@@ -490,7 +491,7 @@ class SdkWorkerTest(unittest.TestCase):
       self.assertEqual(
           dict(resp2.process_bundle.monitoring_data),
           {expected_sid: sample_mi.payload})
-      mock_bp.monitoring_data.assert_called_with(fresh_cache)
+      mock_bp.monitoring_data.assert_called_with(fresh_cache, out=mock.ANY)
 
       prog2 = worker.process_bundle_progress(prog_req, 'prog_2')
       self.assertEqual(len(prog2.process_bundle_progress.monitoring_infos), 0)

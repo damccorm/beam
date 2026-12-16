@@ -17,16 +17,17 @@
  */
 package org.apache.beam.sdk.io.gcp.bigquery;
 
+import com.google.api.services.bigquery.model.TableRow;
 import com.google.cloud.bigquery.storage.v1.AvroRows;
 import com.google.cloud.bigquery.storage.v1.ReadRowsResponse;
 import com.google.cloud.bigquery.storage.v1.ReadSession;
 import java.io.IOException;
 import org.apache.avro.Schema;
-import org.apache.avro.generic.GenericDatumReader;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.BinaryDecoder;
 import org.apache.avro.io.DatumReader;
 import org.apache.avro.io.DecoderFactory;
+import org.apache.beam.sdk.extensions.avro.io.FastGenericDatumReader;
 import org.apache.beam.sdk.util.Preconditions;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
@@ -34,12 +35,13 @@ class BigQueryStorageAvroReader implements BigQueryStorageReader {
 
   private final Schema avroSchema;
   private final DatumReader<GenericRecord> datumReader;
+  private BigQueryAvroUtils.@Nullable AvroToTableRowDatumReader tableRowReader;
   private @Nullable BinaryDecoder decoder;
   private long rowCount;
 
   BigQueryStorageAvroReader(ReadSession readSession) {
     this.avroSchema = new Schema.Parser().parse(readSession.getAvroSchema().getSchema());
-    this.datumReader = new GenericDatumReader<>(avroSchema);
+    this.datumReader = new FastGenericDatumReader<>(avroSchema);
     this.rowCount = 0;
     decoder = null;
   }
@@ -69,6 +71,16 @@ class BigQueryStorageAvroReader implements BigQueryStorageReader {
     @SuppressWarnings("nullness")
     GenericRecord newRecord = datumReader.read(/* reuse= */ null, decoder);
     return newRecord;
+  }
+
+  TableRow readSingleTableRow() throws IOException {
+    BinaryDecoder dec = Preconditions.checkStateNotNull(decoder);
+    BigQueryAvroUtils.AvroToTableRowDatumReader trReader = this.tableRowReader;
+    if (trReader == null) {
+      trReader = new BigQueryAvroUtils.AvroToTableRowDatumReader(avroSchema);
+      this.tableRowReader = trReader;
+    }
+    return trReader.read(/* reuse= */ null, dec);
   }
 
   @Override

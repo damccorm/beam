@@ -111,9 +111,7 @@ class BatchLoads<DestinationT, ElementT>
     }
     return input.apply(
         "rewindowIntoGlobal",
-        Window.<T>into(new GlobalWindows())
-            .triggering(DefaultTrigger.of())
-            .discardingFiredPanes());
+        Window.<T>into(new GlobalWindows()).triggering(DefaultTrigger.of()).discardingFiredPanes());
   }
 
   @VisibleForTesting static final int DEFAULT_MAX_NUM_WRITERS_PER_BUNDLE = 20;

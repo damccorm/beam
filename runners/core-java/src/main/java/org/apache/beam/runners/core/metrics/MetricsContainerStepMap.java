@@ -48,8 +48,6 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 public class MetricsContainerStepMap implements Serializable {
 
-  private static final MetricsContainerImpl[] EMPTY_CONTAINERS = new MetricsContainerImpl[0];
-
   private Map<String, MetricsContainerImpl> metricsContainers;
   private MetricsContainerImpl unboundContainer = new MetricsContainerImpl(null);
   // Lazily rebuilt array snapshot of the append-only metricsContainers values, avoiding
@@ -90,7 +88,7 @@ public class MetricsContainerStepMap implements Serializable {
       synchronized (this) {
         snap = containerSnapshot;
         if (snap == null) {
-          snap = metricsContainers.values().toArray(EMPTY_CONTAINERS);
+          snap = metricsContainers.values().toArray(new MetricsContainerImpl[0]);
           containerSnapshot = snap;
         }
       }
@@ -235,7 +233,9 @@ public class MetricsContainerStepMap implements Serializable {
     return builder.build();
   }
 
-  /** Populates cumulative MonitoringInfo data directly into {@code out} without intermediate maps. */
+  /**
+   * Populates cumulative MonitoringInfo data directly into {@code out} without intermediate maps.
+   */
   public void populateMonitoringData(ShortIdMap shortIds, Map<String, ByteString> out) {
     for (MetricsContainerImpl container : snapshot()) {
       container.populateMonitoringData(shortIds, out);

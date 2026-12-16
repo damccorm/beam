@@ -61,6 +61,7 @@ public class CreateTableHelpers {
    * <p>TODO: We should put a bound on memory usage of this. Use guava cache instead.
    */
   private static Set<String> createdTables = Collections.newSetFromMap(new ConcurrentHashMap<>());
+
   private static final AtomicLong clearEpoch = new AtomicLong();
 
   private static final Duration INITIAL_RPC_BACKOFF = Duration.millis(500);

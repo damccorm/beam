@@ -806,7 +806,7 @@ public class StateFetchingIteratorsTest {
           };
       StateFetchingIterators.PipelinedStateFetchingIterator it =
           new StateFetchingIterators.PipelinedStateFetchingIterator(
-              client, StateRequest.getDefaultInstance(), /*maxPrefetchChunks=*/ 3, 1024 * 1024);
+              client, StateRequest.getDefaultInstance(), /* maxPrefetchChunks= */ 3, 1024 * 1024);
       // Speculative prefetch fetches only 1 chunk before first next().
       it.prefetch();
       assertEquals(1, callCount.get());
@@ -841,7 +841,7 @@ public class StateFetchingIteratorsTest {
       // >= 150B), then stops at 3 total calls until consumer drains.
       StateFetchingIterators.PipelinedStateFetchingIterator it =
           new StateFetchingIterators.PipelinedStateFetchingIterator(
-              client, StateRequest.getDefaultInstance(), /*maxPrefetchChunks=*/ 8, 150);
+              client, StateRequest.getDefaultInstance(), /* maxPrefetchChunks= */ 8, 150);
       assertEquals(big, it.next());
       assertTrue(reachedThree.await(5, java.util.concurrent.TimeUnit.SECONDS));
       assertEquals(3, callCount.get());

@@ -1257,8 +1257,7 @@ public class BigQueryAvroUtilsTest {
             .endRecord();
     Schema tsSchema = LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
     Schema dateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
-    Schema decSchema =
-        LogicalTypes.decimal(38, 9).addToSchema(Schema.create(Schema.Type.BYTES));
+    Schema decSchema = LogicalTypes.decimal(38, 9).addToSchema(Schema.create(Schema.Type.BYTES));
     Schema schema =
         SchemaBuilder.record("root")
             .fields()
@@ -1332,7 +1331,9 @@ public class BigQueryAvroUtilsTest {
             .set("flag", true)
             .set("ts", 1700000000123456L)
             .set("dt", 19700)
-            .set("raw_bytes", ByteBuffer.wrap("binary-payload-bytes".getBytes(StandardCharsets.UTF_8)))
+            .set(
+                "raw_bytes",
+                ByteBuffer.wrap("binary-payload-bytes".getBytes(StandardCharsets.UTF_8)))
             .set("dec", decBuf)
             .set("tags", Lists.newArrayList(new Utf8("t1"), new Utf8("t2")))
             .set("nested_rec", nested)

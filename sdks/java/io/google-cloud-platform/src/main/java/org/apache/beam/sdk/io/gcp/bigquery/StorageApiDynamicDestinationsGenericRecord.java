@@ -148,8 +148,7 @@ class StorageApiDynamicDestinationsGenericRecord<T, DestinationT extends @NonNul
             isCdc ? cachedCdcRecordSerializer : cachedRecordSerializer;
         if (cached != null && cached.matchesSchema(recSchema)) {
           activeSerializer = cached;
-        } else if (recSchema
-            != (isCdc ? incompatibleCdcRecordSchema : incompatibleRecordSchema)) {
+        } else if (recSchema != (isCdc ? incompatibleCdcRecordSchema : incompatibleRecordSchema)) {
           try {
             StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer compiled =
                 StorageApiDirectProtoSerializer.CompiledGenericRecordSerializer.compile(

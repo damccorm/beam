@@ -323,9 +323,7 @@ public class BigQueryStorageWriteApiSchemaTransformProvider
           configuration.getDrop() != null
               || configuration.getKeep() != null
               || configuration.getOnly() != null;
-      if (!fetchNestedRecord
-          && !hasRowFilter
-          && isDirectBeamRowStorageCompatible(rowSchema)) {
+      if (!fetchNestedRecord && !hasRowFilter && isDirectBeamRowStorageCompatible(rowSchema)) {
         // Bypass Row -> TableRow -> Proto round-trip and serialize Beam Rows directly to Storage
         // Write API proto bytes.
         write = write.to(dynamicDestinations).useBeamSchema();

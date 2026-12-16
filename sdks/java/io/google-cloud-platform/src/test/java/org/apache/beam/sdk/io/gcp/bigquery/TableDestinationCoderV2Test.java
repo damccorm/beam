@@ -60,14 +60,12 @@ public class TableDestinationCoderV2Test {
     assertTrue(shardedCoder.consistentWithEquals());
 
     TableDestination dest = new TableDestination("p:d.t", "desc", "{\"type\":\"DAY\"}");
-    ShardedKey<TableDestination> k1 =
-        ShardedKey.of(dest, "s1".getBytes(StandardCharsets.UTF_8));
+    ShardedKey<TableDestination> k1 = ShardedKey.of(dest, "s1".getBytes(StandardCharsets.UTF_8));
     ShardedKey<TableDestination> k2 =
         ShardedKey.of(
             new TableDestination("p:d.t", "desc", "{\"type\":\"DAY\"}"),
             "s1".getBytes(StandardCharsets.UTF_8));
-    ShardedKey<TableDestination> k3 =
-        ShardedKey.of(dest, "s2".getBytes(StandardCharsets.UTF_8));
+    ShardedKey<TableDestination> k3 = ShardedKey.of(dest, "s2".getBytes(StandardCharsets.UTF_8));
 
     CoderProperties.coderConsistentWithEquals(shardedCoder, k1, k2);
     CoderProperties.coderConsistentWithEquals(shardedCoder, k1, k3);

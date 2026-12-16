@@ -1581,7 +1581,12 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
         return;
       }
       writeRecord(
-          maybeDestination.destination, c.element(), window, c.pane(), c.timestamp(), outputReceiver);
+          maybeDestination.destination,
+          c.element(),
+          window,
+          c.pane(),
+          c.timestamp(),
+          outputReceiver);
     }
   }
 
@@ -2363,7 +2368,9 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
           throw new IOException("Invalid Zstd-compressed spill chunk rawLen=" + rawLen);
         }
         byte[] dst = zstdOutBuf;
-        if (dst == null || dst.length < rawLen || (dst.length > 4 * 1024 * 1024 && rawLen <= 128 * 1024)) {
+        if (dst == null
+            || dst.length < rawLen
+            || (dst.length > 4 * 1024 * 1024 && rawLen <= 128 * 1024)) {
           dst = new byte[Math.max(rawLen, 64 * 1024)];
           zstdOutBuf = dst;
         }
@@ -2461,7 +2468,8 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
             lastDest = destination;
             lastWriter = writer;
           }
-          OutputT formattedRecord = formatRecordWithErrorHandling(input, outputReceiver, inputCoder);
+          OutputT formattedRecord =
+              formatRecordWithErrorHandling(input, outputReceiver, inputCoder);
           if (formattedRecord == null) {
             continue;
           }

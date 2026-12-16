@@ -704,7 +704,9 @@ public class FastGenericDatumWriter<T> extends GenericDatumWriter<T> {
   @Override
   public void write(T datum, Encoder out) throws IOException {
     NodeSpec spec = compiledSpec;
-    if (spec != null && out instanceof BinaryEncoder && writeDirect(spec, datum, (BinaryEncoder) out)) {
+    if (spec != null
+        && out instanceof BinaryEncoder
+        && writeDirect(spec, datum, (BinaryEncoder) out)) {
       return;
     }
     super.write(datum, out);

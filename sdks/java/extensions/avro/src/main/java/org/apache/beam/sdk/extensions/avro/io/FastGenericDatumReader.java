@@ -171,8 +171,7 @@ public class FastGenericDatumReader<T> extends GenericDatumReader<T> {
     return compileNode(reader, data, defaultJavaString, new HashSet<>(), 0);
   }
 
-  private static boolean isWireCompatible(
-      Schema w, Schema r, Set<String> active, int depth) {
+  private static boolean isWireCompatible(Schema w, Schema r, Set<String> active, int depth) {
     if (depth > MAX_DEPTH) {
       return false;
     }
@@ -330,8 +329,7 @@ public class FastGenericDatumReader<T> extends GenericDatumReader<T> {
                 s.getValueType(), specificData, defaultJavaString, activeRecords, depth + 1);
         return val == null
             ? null
-            : new NodeSpec(
-                K_MAP, s, isJavaString(s, defaultJavaString), val, null, 0, null, null);
+            : new NodeSpec(K_MAP, s, isJavaString(s, defaultJavaString), val, null, 0, null, null);
       case UNION:
         List<Schema> branches = s.getTypes();
         if (branches.size() == 2) {

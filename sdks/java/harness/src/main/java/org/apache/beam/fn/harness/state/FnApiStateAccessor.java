@@ -321,7 +321,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     if (lastUserStateKey != null
         && encodedKey.equals(lastUserStateKey)
         && encodedWindow.equals(lastUserStateWindow)) {
-      // Refresh references so subsequent lookups in the same element hit ByteString's `==` fast path
+      // Refresh references so subsequent lookups in the same element hit ByteString's `==` fast
+      // path
       this.lastUserStateKey = encodedKey;
       this.lastUserStateWindow = encodedWindow;
       for (int i = 0; i < lastUserStateCount; i++) {
@@ -485,8 +486,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
-                CachingValueState<T> state =
-                    new CachingValueState<>(newBagUserState(key, coder));
+                CachingValueState<T> state = new CachingValueState<>(newBagUserState(key, coder));
                 stateFinalizers.add(state::flushAndClose);
                 return state;
               }

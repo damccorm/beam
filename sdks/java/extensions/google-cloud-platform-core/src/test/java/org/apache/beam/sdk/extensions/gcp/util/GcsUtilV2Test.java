@@ -1504,8 +1504,7 @@ public class GcsUtilV2Test {
     // 2. Read opens the stream.
     ByteBuffer buf = ByteBuffer.allocate(16);
     assertEquals(16, ch.read(buf));
-    org.junit.Assert.assertArrayEquals(
-        java.util.Arrays.copyOfRange(data, 1024, 1040), buf.array());
+    org.junit.Assert.assertArrayEquals(java.util.Arrays.copyOfRange(data, 1024, 1040), buf.array());
     assertEquals(1040L, ch.position());
 
     // 3. No-op seek does not call reader.seek().

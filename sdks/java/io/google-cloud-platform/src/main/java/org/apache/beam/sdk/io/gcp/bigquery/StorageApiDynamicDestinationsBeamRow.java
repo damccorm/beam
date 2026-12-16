@@ -90,7 +90,8 @@ class StorageApiDynamicDestinationsBeamRow<T, DestinationT extends @NonNull Obje
       this.descriptor =
           TableRowToStorageApiProto.getDescriptorFromTableSchema(tableSchema, true, false);
       this.directSerializer =
-          StorageApiDirectProtoSerializer.CompiledBeamRowSerializer.compile(schema, this.descriptor);
+          StorageApiDirectProtoSerializer.CompiledBeamRowSerializer.compile(
+              schema, this.descriptor);
       this.rowSerializer = CompiledBeamRowSerializer.compile(schema, this.descriptor);
       if (usesCdc) {
         cdcDescriptor =

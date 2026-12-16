@@ -355,7 +355,8 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
         T row = (T) ((BigQueryStorageAvroReader) reader).readSingleTableRow();
         current = row;
       } else {
-        SchemaAndRecord schemaAndRecord = new SchemaAndRecord(reader.readSingleRecord(), tableSchema);
+        SchemaAndRecord schemaAndRecord =
+            new SchemaAndRecord(reader.readSingleRecord(), tableSchema);
 
         current = parseFn.apply(schemaAndRecord);
       }

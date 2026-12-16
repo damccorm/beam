@@ -942,7 +942,7 @@ public class StateFetchingIterators {
 
     @Override
     public void prefetch() {
-      issueNextIfNeeded(/*fromBackground=*/ false);
+      issueNextIfNeeded(/* fromBackground= */ false);
     }
 
     @Override
@@ -980,7 +980,7 @@ public class StateFetchingIterators {
           }
         }
         if (needIssue) {
-          issueNextIfNeeded(/*fromBackground=*/ false);
+          issueNextIfNeeded(/* fromBackground= */ false);
           continue;
         }
         break;
@@ -1037,7 +1037,7 @@ public class StateFetchingIterators {
       }
 
       if (!reachedEof) {
-        issueNextIfNeeded(/*fromBackground=*/ false);
+        issueNextIfNeeded(/* fromBackground= */ false);
       }
       return stateResponse.getGet().getData();
     }
@@ -1061,8 +1061,7 @@ public class StateFetchingIterators {
       }
 
       StateRequest.Builder requestBuilder =
-          stateRequestForFirstChunk
-              .toBuilder()
+          stateRequestForFirstChunk.toBuilder()
               .setGet(StateGetRequest.newBuilder().setContinuationToken(token));
       CompletableFuture<StateResponse> future;
       try {
@@ -1128,7 +1127,7 @@ public class StateFetchingIterators {
         lock.notifyAll();
       }
       if (shouldChain) {
-        issueNextIfNeeded(/*fromBackground=*/ true);
+        issueNextIfNeeded(/* fromBackground= */ true);
       }
     }
   }

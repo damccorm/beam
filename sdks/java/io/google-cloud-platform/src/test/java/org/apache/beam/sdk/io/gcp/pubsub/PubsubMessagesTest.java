@@ -226,8 +226,7 @@ public class PubsubMessagesTest {
             .build();
     PubsubMessage tsRt = decoder.apply(protoWithTs.toByteArray());
     assertArrayEquals("payload".getBytes(StandardCharsets.UTF_8), tsRt.getPayload());
-    assertEquals(
-        ImmutableMap.of("source", "us-central1", "region", "us"), tsRt.getAttributeMap());
+    assertEquals(ImmutableMap.of("source", "us-central1", "region", "us"), tsRt.getAttributeMap());
     assertEquals("m-9", tsRt.getMessageId());
     assertEquals("ord-1", tsRt.getOrderingKey());
 
@@ -289,7 +288,8 @@ public class PubsubMessagesTest {
 
     // Duplicate attribute keys on the wire: protobuf map semantics keep the last value.
     java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream();
-    com.google.protobuf.CodedOutputStream cos = com.google.protobuf.CodedOutputStream.newInstance(raw);
+    com.google.protobuf.CodedOutputStream cos =
+        com.google.protobuf.CodedOutputStream.newInstance(raw);
     String[][] pairs = {{"a", "1"}, {"b", "2"}, {"a", "3"}, {"b", "4"}, {"c", "5"}};
     for (String[] kv : pairs) {
       int entryLen =

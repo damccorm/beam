@@ -52,7 +52,12 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
     @SuppressWarnings("nullness")
     AvroSink.FastAvroOcfWriter<AvroT> fast =
         AvroSink.tryCreateFastOcfWriter(
-            datumWriter, codec, schema, Collections.emptyMap(), AVRO_SYNC_INTERVAL, getOutputStream());
+            datumWriter,
+            codec,
+            schema,
+            Collections.emptyMap(),
+            AVRO_SYNC_INTERVAL,
+            getOutputStream());
     if (fast != null) {
       this.fastWriter = fast;
       this.writer = null;

@@ -340,16 +340,16 @@ public class StorageApiDynamicDestinationsTableRow<T, DestinationT extends @NonN
           && collectedExceptions == TableRowToStorageApiProto.ErrorCollector.DONT_COLLECT
           && tableRow.getF() == null) {
         try {
-          byte[] payloadBytes =
-              serializerToUse.serialize(tableRow, changeType, changeSequenceNum);
+          byte[] payloadBytes = serializerToUse.serialize(tableRow, changeType, changeSequenceNum);
           return StorageApiWritePayload.of(
               payloadBytes,
               null,
               formatRecordOnFailureFunction != null ? toFailsafeTableRow(element) : null,
               timestamp,
               schemaHash);
-        } catch (UnsupportedOperationException fallback) {
-          // Nested list-style TableRow inside a struct: fall through to general DynamicMessage path.
+        } catch (StorageApiDirectProtoSerializer.FallbackToDynamicMessageException fallback) {
+          // Nested list-style TableRow inside a struct or case-colliding keys: fall through to
+          // general DynamicMessage path.
         }
       }
       // If autoSchemaUpdates==true, then we allow unknown values at this step and insert them into

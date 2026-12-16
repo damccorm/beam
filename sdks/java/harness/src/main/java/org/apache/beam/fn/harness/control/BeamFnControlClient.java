@@ -200,7 +200,9 @@ public class BeamFnControlClient {
       int active = activeDrainers.get();
       long dequeued = dequeuedBundles.get();
       // Only grow past TARGET_BUNDLE_DRAINERS when existing drainers are stalled or falling behind.
-      if (active == 0 || dequeued == snapshot || (queued > active * 2 && (dequeued - snapshot) < active)) {
+      if (active == 0
+          || dequeued == snapshot
+          || (queued > active * 2 && (dequeued - snapshot) < active)) {
         int toSpawn = Math.min(queued, Math.max(1, active));
         for (int i = 0; i < toSpawn && !pendingBundles.isEmpty(); i++) {
           activeDrainers.incrementAndGet();

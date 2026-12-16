@@ -289,9 +289,7 @@ public final class PubsubMessages {
                 + (val.isEmpty() ? 0 : CodedOutputStream.computeStringSize(2, val));
         attrEntrySizes[idx++] = entrySize;
         size +=
-            ATTRIBUTES_TAG_SIZE
-                + CodedOutputStream.computeUInt32SizeNoTag(entrySize)
-                + entrySize;
+            ATTRIBUTES_TAG_SIZE + CodedOutputStream.computeUInt32SizeNoTag(entrySize) + entrySize;
       }
     }
     if (hasMessageId) {
@@ -472,8 +470,7 @@ public final class PubsubMessages {
    * every decoded message while matching {@code Collections.unmodifiableMap(HashMap)} semantics
    * (including returning {@code null} on {@code get(null)} and being {@link Serializable}).
    */
-  static final class SmallAttrMap extends AbstractMap<String, String>
-      implements Serializable {
+  static final class SmallAttrMap extends AbstractMap<String, String> implements Serializable {
     private static final long serialVersionUID = 1L;
     final int size;
     final String k0;

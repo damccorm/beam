@@ -154,6 +154,11 @@ cdef class ByteCountingOutputStream(OutputStream):
       self.write_var_int64(blen)
     self.count += blen
 
+  cpdef add_byte_count(self, size_t blen, bint nested=False):
+    if nested:
+      self.write_var_int64(blen)
+    self.count += blen
+
   cpdef write_var_int64(self, libc.stdint.int64_t signed_v):
     self.count += get_varint_size(signed_v)
 

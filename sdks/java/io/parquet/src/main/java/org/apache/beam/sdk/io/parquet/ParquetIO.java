@@ -760,8 +760,7 @@ public class ParquetIO {
       private static final int ROW_GROUP_PREFETCH_MIN_BYTES = 16 * 1024 * 1024;
       private static final long WHOLE_FILE_BUFFER_MIN_HEAP_BYTES = 1024L * 1024 * 1024;
       private static final int WHOLE_FILE_BUFFER_MAX_PERMITS =
-          Math.max(
-              2, Math.min(8, (int) (Runtime.getRuntime().maxMemory() / (512L * 1024 * 1024))));
+          Math.max(2, Math.min(8, (int) (Runtime.getRuntime().maxMemory() / (512L * 1024 * 1024))));
       private static final java.util.concurrent.Semaphore WHOLE_FILE_BUFFER_PERMITS =
           new java.util.concurrent.Semaphore(WHOLE_FILE_BUFFER_MAX_PERMITS);
       private static final java.util.ArrayDeque<java.lang.ref.SoftReference<byte[]>>
@@ -1091,12 +1090,12 @@ public class ParquetIO {
               channel.position(0L);
               inputFile =
                   (cached != null && cached.footerTail != null)
-                      ? new BeamParquetInputFile(
-                          channel, cached.footerTail, cached.footerTailStart)
+                      ? new BeamParquetInputFile(channel, cached.footerTail, cached.footerTailStart)
                       : new BeamParquetInputFile(channel);
             }
           } else if (cached != null && cached.footerTail != null) {
-            inputFile = new BeamParquetInputFile(channel, cached.footerTail, cached.footerTailStart);
+            inputFile =
+                new BeamParquetInputFile(channel, cached.footerTail, cached.footerTailStart);
           } else {
             inputFile = new BeamParquetInputFile(channel);
           }
@@ -1564,8 +1563,7 @@ public class ParquetIO {
           }
           try {
             this.channelPos = channel.position();
-            this.pos =
-                (initialTailBuffer != null && initialTailStart == 0L) ? 0L : this.channelPos;
+            this.pos = (initialTailBuffer != null && initialTailStart == 0L) ? 0L : this.channelPos;
           } catch (IOException e) {
             this.pos = 0L;
             this.channelPos = 0L;
@@ -2118,8 +2116,8 @@ public class ParquetIO {
 
   /**
    * Bounded JVM-wide heap {@link ByteBufferAllocator} using 4 sub-buckets per power of two from 4
-   * KiB to 4 MiB (~8% average internal fragmentation) to avoid repeated zero-filled {@code
-   * byte[]} allocations in Parquet's {@code CapacityByteArrayOutputStream.addSlab} and {@code
+   * KiB to 4 MiB (~8% average internal fragmentation) to avoid repeated zero-filled {@code byte[]}
+   * allocations in Parquet's {@code CapacityByteArrayOutputStream.addSlab} and {@code
    * ConcatenatingByteBufferCollector}.
    */
   @VisibleForTesting

@@ -99,6 +99,17 @@ final class StorageApiDirectProtoSerializer {
   private StorageApiDirectProtoSerializer() {}
 
   /**
+   * Internal control-flow exception signaling that a record hits a rare edge case (e.g. a nested
+   * list-style {@code TableRow} inside a struct or duplicate case-colliding map keys) and should
+   * fall back to the general {@code DynamicMessage} path.
+   */
+  static final class FallbackToDynamicMessageException extends RuntimeException {
+    FallbackToDynamicMessageException() {
+      super(null, null, false, false);
+    }
+  }
+
+  /**
    * Reusable, growable, zero-wrapper protobuf wire-format writer backed by a single {@code byte[]}.
    * Eliminates per-row and per-nested-message {@code CodedOutputStream.newInstance(out, N)} buffer
    * allocation/zeroing and intermediate {@code flush()} copies, and uses JDK's vectorized {@code
@@ -481,8 +492,10 @@ final class StorageApiDirectProtoSerializer {
     private final String fullName;
     private final Map<String, CompiledTableRowField> fieldsByLowerName;
     // Positional hint array seeded in schema order and updated on exact-name misses via benign
-    // atomic reference stores (CompiledTableRowField is immutable and always verified by lowerName).
+    // atomic reference stores (CompiledTableRowField is immutable and always verified by
+    // lowerName).
     private final CompiledTableRowField[] fieldsByPosition;
+    private final int largeFieldWords;
     private final int requiredFieldCount;
     private final long expectedRequiredMask;
     private final String[] requiredFieldLowerNames;
@@ -493,6 +506,7 @@ final class StorageApiDirectProtoSerializer {
     private final int cdcChangeSqnFieldNumber;
 
     private static final class CompiledTableRowField {
+      final int fieldIndex;
       final int fieldNumber;
       final String lowerName;
       final String fullName;
@@ -505,6 +519,7 @@ final class StorageApiDirectProtoSerializer {
       final @Nullable CompiledTableRowSerializer nestedSerializer;
 
       CompiledTableRowField(
+          int fieldIndex,
           int fieldNumber,
           String lowerName,
           String fullName,
@@ -515,6 +530,7 @@ final class StorageApiDirectProtoSerializer {
           boolean isRequired,
           int requiredBitIndex,
           @Nullable CompiledTableRowSerializer nestedSerializer) {
+        this.fieldIndex = fieldIndex;
         this.fieldNumber = fieldNumber;
         this.lowerName = lowerName;
         this.fullName = fullName;
@@ -537,6 +553,7 @@ final class StorageApiDirectProtoSerializer {
       List<CompiledTableRowField> orderedFields = new ArrayList<>();
       Set<String> reqSet = new HashSet<>();
       int reqIdx = 0;
+      int fieldIdx = 0;
 
       for (SchemaInformation sub : schemaInformation.getSubFields()) {
         // Intern schema field names so lowerName.equals(rawKey) hits String's `==` fast path when
@@ -566,6 +583,7 @@ final class StorageApiDirectProtoSerializer {
         }
         CompiledTableRowField cf =
             new CompiledTableRowField(
+                fieldIdx++,
                 fd.getNumber(),
                 lower,
                 sub.getFullName(),
@@ -599,6 +617,7 @@ final class StorageApiDirectProtoSerializer {
           schemaInformation.getFullName(),
           byName,
           orderedFields.toArray(new CompiledTableRowField[0]),
+          fieldIdx > 64 ? ((fieldIdx - 64 + 63) >>> 6) : 0,
           reqIdx,
           expectedMask,
           reqNames,
@@ -613,6 +632,7 @@ final class StorageApiDirectProtoSerializer {
         String fullName,
         Map<String, CompiledTableRowField> fieldsByLowerName,
         CompiledTableRowField[] fieldsByPosition,
+        int largeFieldWords,
         int requiredFieldCount,
         long expectedRequiredMask,
         String[] requiredFieldLowerNames,
@@ -624,6 +644,7 @@ final class StorageApiDirectProtoSerializer {
       this.fullName = fullName;
       this.fieldsByLowerName = fieldsByLowerName;
       this.fieldsByPosition = fieldsByPosition;
+      this.largeFieldWords = largeFieldWords;
       this.requiredFieldCount = requiredFieldCount;
       this.expectedRequiredMask = expectedRequiredMask;
       this.requiredFieldLowerNames = requiredFieldLowerNames;
@@ -651,6 +672,8 @@ final class StorageApiDirectProtoSerializer {
         @Nullable String changeType,
         @Nullable String changeSequenceNum)
         throws SchemaConversionException, IOException {
+      long seenFieldMask = 0L;
+      long @Nullable [] seenFieldsLarge = null;
       long seenRequiredMask = 0L;
       @Nullable Set<String> requiredRemainingLarge = null;
       if (!allowMissingRequiredFields && requiredFieldCount > 64) {
@@ -668,10 +691,30 @@ final class StorageApiDirectProtoSerializer {
         @SuppressWarnings("unchecked")
         ArrayMap<String, Object> am = (ArrayMap<String, Object>) sourceMap;
         for (int i = 0, sz = am.size(); i < sz; i++) {
+          CompiledTableRowField field = resolveMapEntryField(i, am.getKey(i), am.getValue(i));
+          if (field == null) {
+            continue;
+          }
+          if (field.fieldIndex < 64) {
+            long bit = 1L << field.fieldIndex;
+            if ((seenFieldMask & bit) != 0L) {
+              throw new FallbackToDynamicMessageException();
+            }
+            seenFieldMask |= bit;
+          } else {
+            if (seenFieldsLarge == null) {
+              seenFieldsLarge = new long[largeFieldWords];
+            }
+            int word = (field.fieldIndex - 64) >>> 6;
+            long bit = 1L << (field.fieldIndex & 63);
+            if ((seenFieldsLarge[word] & bit) != 0L) {
+              throw new FallbackToDynamicMessageException();
+            }
+            seenFieldsLarge[word] |= bit;
+          }
           seenRequiredMask =
-              writeMapEntry(
-                  i,
-                  am.getKey(i),
+              writeResolvedMapEntry(
+                  field,
                   am.getValue(i),
                   cos,
                   stack,
@@ -682,10 +725,31 @@ final class StorageApiDirectProtoSerializer {
       } else {
         int slot = 0;
         for (Map.Entry<String, Object> entry : sourceMap.entrySet()) {
+          CompiledTableRowField field =
+              resolveMapEntryField(slot++, entry.getKey(), entry.getValue());
+          if (field == null) {
+            continue;
+          }
+          if (field.fieldIndex < 64) {
+            long bit = 1L << field.fieldIndex;
+            if ((seenFieldMask & bit) != 0L) {
+              throw new FallbackToDynamicMessageException();
+            }
+            seenFieldMask |= bit;
+          } else {
+            if (seenFieldsLarge == null) {
+              seenFieldsLarge = new long[largeFieldWords];
+            }
+            int word = (field.fieldIndex - 64) >>> 6;
+            long bit = 1L << (field.fieldIndex & 63);
+            if ((seenFieldsLarge[word] & bit) != 0L) {
+              throw new FallbackToDynamicMessageException();
+            }
+            seenFieldsLarge[word] |= bit;
+          }
           seenRequiredMask =
-              writeMapEntry(
-                  slot++,
-                  entry.getKey(),
+              writeResolvedMapEntry(
+                  field,
                   entry.getValue(),
                   cos,
                   stack,
@@ -728,16 +792,8 @@ final class StorageApiDirectProtoSerializer {
       }
     }
 
-    private long writeMapEntry(
-        int slot,
-        String rawKey,
-        @Nullable Object rawVal,
-        DirectProtoWriter cos,
-        BufferStack stack,
-        int depth,
-        long seenRequiredMask,
-        @Nullable Set<String> requiredRemainingLarge)
-        throws SchemaConversionException {
+    private @Nullable CompiledTableRowField resolveMapEntryField(
+        int slot, String rawKey, @Nullable Object rawVal) throws SchemaConversionException {
       @Nullable CompiledTableRowField field = null;
       CompiledTableRowField[] pos = this.fieldsByPosition;
       if (slot < pos.length) {
@@ -757,7 +813,7 @@ final class StorageApiDirectProtoSerializer {
         field = fieldsByLowerName.get(lowerKey);
         if (field == null) {
           if (ignoreUnknownValues) {
-            return seenRequiredMask;
+            return null;
           }
           boolean isRepeated = rawVal instanceof List;
           boolean isStruct = isStructValue(rawVal);
@@ -772,17 +828,30 @@ final class StorageApiDirectProtoSerializer {
               isStruct);
         }
       }
+      return field;
+    }
 
+    private long writeResolvedMapEntry(
+        CompiledTableRowField field,
+        @Nullable Object rawVal,
+        DirectProtoWriter cos,
+        BufferStack stack,
+        int depth,
+        long seenRequiredMask,
+        @Nullable Set<String> requiredRemainingLarge)
+        throws SchemaConversionException {
       if (!allowMissingRequiredFields && field.isRequired) {
-        if (field.requiredBitIndex >= 0) {
-          seenRequiredMask |= (1L << field.requiredBitIndex);
-        } else if (requiredRemainingLarge != null) {
+        if (requiredRemainingLarge != null) {
           requiredRemainingLarge.remove(field.lowerName);
+        } else if (field.requiredBitIndex >= 0) {
+          seenRequiredMask |= (1L << field.requiredBitIndex);
         }
       }
 
       try {
         writeField(field, rawVal, cos, stack, depth);
+      } catch (FallbackToDynamicMessageException fallback) {
+        throw fallback;
       } catch (Exception e) {
         throw new SchemaDoesntMatchException(
             "Problem converting field " + field.fullName + " expected type: " + field.bqType, e);
@@ -1083,8 +1152,8 @@ final class StorageApiDirectProtoSerializer {
           if (!(value instanceof AbstractMap)) {
             throw unexpectedValue(field, value);
           }
-          if (value instanceof TableRow && ((TableRow) value).getF() != null) {
-            throw new UnsupportedOperationException("List-based TableRow inside struct");
+          if (value instanceof TableRow && ((TableRow) value).get("f") instanceof List) {
+            throw new FallbackToDynamicMessageException();
           }
           CompiledTableRowSerializer nested =
               Preconditions.checkStateNotNull(field.nestedSerializer);
@@ -1382,7 +1451,8 @@ final class StorageApiDirectProtoSerializer {
                 long sec = inst.getEpochSecond();
                 long micros =
                     sec >= 0
-                        ? Math.addExact(Math.multiplyExact(sec, 1_000_000L), inst.getNano() / 1_000L)
+                        ? Math.addExact(
+                            Math.multiplyExact(sec, 1_000_000L), inst.getNano() / 1_000L)
                         : ChronoUnit.MICROS.between(Instant.EPOCH, inst);
                 cos.writeInt64(fieldNum, micros);
               };
@@ -1495,21 +1565,36 @@ final class StorageApiDirectProtoSerializer {
 
     static CompiledGenericRecordSerializer compile(
         org.apache.avro.Schema avroSchema, Descriptor descriptor) {
+      com.google.common.base.Preconditions.checkArgument(
+          avroSchema.getType() == org.apache.avro.Schema.Type.RECORD,
+          "Expected Avro RECORD schema, got %s",
+          avroSchema.getType());
       List<org.apache.avro.Schema.Field> fields = avroSchema.getFields();
       int n = fields.size();
       AvroFieldWriter[] writers = new AvroFieldWriter[n];
       boolean[] nullableArr = new boolean[n];
       String[] protoNames = new String[n];
+      Set<String> matchedProtoFields = new HashSet<>(n);
       for (int i = 0; i < n; i++) {
         org.apache.avro.Schema.Field f = fields.get(i);
-        String lower = f.name().toLowerCase(Locale.ROOT);
-        FieldDescriptor fd =
-            Preconditions.checkStateNotNull(
-                descriptor.findFieldByName(lower), "Missing proto field %s", lower);
-        TypeWithNullability twn = TypeWithNullability.create(f.schema());
-        nullableArr[i] = fd.isOptional() || twn.isNullable();
+        @Nullable FieldDescriptor fd = findFieldByLowerName(descriptor, f.name());
+        if (fd == null) {
+          throw new IllegalArgumentException("Missing proto field " + f.name());
+        }
+        matchedProtoFields.add(fd.getName());
+        boolean avroAllowsNull =
+            f.schema().getType() == org.apache.avro.Schema.Type.UNION
+                && f.schema().getTypes().stream()
+                    .anyMatch(t -> t.getType() == org.apache.avro.Schema.Type.NULL);
+        nullableArr[i] = fd.isOptional() || (fd.isRepeated() && avroAllowsNull);
         protoNames[i] = fd.getName();
-        writers[i] = compileFieldWriter(fd, f.schema());
+        writers[i] = compileFieldWriter(fd, f.schema(), false);
+      }
+      for (FieldDescriptor fd : descriptor.getFields()) {
+        if (fd.isRequired() && !matchedProtoFields.contains(fd.getName())) {
+          throw new IllegalArgumentException(
+              "Avro schema is missing required proto field " + fd.getName());
+        }
       }
       @Nullable FieldDescriptor cdcTypeFd =
           descriptor.findFieldByName(StorageApiCDC.CHANGE_TYPE_COLUMN);
@@ -1580,85 +1665,176 @@ final class StorageApiDirectProtoSerializer {
       }
     }
 
+    private static @Nullable FieldDescriptor findFieldByLowerName(
+        Descriptor descriptor, String name) {
+      String lower = name.toLowerCase(Locale.ROOT);
+      String protoName =
+          BigQuerySchemaUtil.isProtoCompatible(lower)
+              ? lower
+              : BigQuerySchemaUtil.generatePlaceholderFieldName(lower);
+      return descriptor.findFieldByName(protoName);
+    }
+
+    private static void requireProtoType(
+        FieldDescriptor fd, FieldDescriptor.Type expectedType, boolean insideRepeated) {
+      if (!insideRepeated && fd.isRepeated()) {
+        throw new IllegalArgumentException(
+            "Expected singular proto field for " + fd.getName() + ", found repeated");
+      }
+      if (fd.getType() != expectedType) {
+        throw new IllegalArgumentException(
+            "Proto field "
+                + fd.getName()
+                + " has type "
+                + fd.getType()
+                + ", expected "
+                + expectedType);
+      }
+    }
+
     @SuppressWarnings("unchecked")
     private static AvroFieldWriter compileFieldWriter(
-        FieldDescriptor fd, org.apache.avro.Schema schema) {
+        FieldDescriptor fd, org.apache.avro.Schema schema, boolean insideRepeated) {
       int fieldNum = fd.getNumber();
       if (schema.getType() == org.apache.avro.Schema.Type.UNION) {
         TypeWithNullability twn = TypeWithNullability.create(schema);
         com.google.common.base.Preconditions.checkState(
             twn.getType().getType() != org.apache.avro.Schema.Type.UNION,
             "Multiple non-null union types are not supported.");
-        return compileFieldWriter(fd, twn.getType());
+        return compileFieldWriter(fd, twn.getType(), insideRepeated);
       }
       switch (schema.getType()) {
         case RECORD:
           {
-            CompiledGenericRecordSerializer nested = compile(schema, fd.getMessageType());
+            requireProtoType(fd, FieldDescriptor.Type.MESSAGE, insideRepeated);
+            Descriptor nestedDescriptor = fd.getMessageType();
+            CompiledGenericRecordSerializer nested = compile(schema, nestedDescriptor);
             return (v, cos, st, d) -> {
-              DirectProtoWriter nestedCos = st.acquire(d + 1);
-              nested.writeRecord((GenericRecord) v, nestedCos, st, d + 1, null, null);
-              cos.writeByteArray(fieldNum, nestedCos.rawBuf(), 0, nestedCos.rawCount());
+              GenericRecord nestedRec = (GenericRecord) v;
+              if (nested.matchesSchema(nestedRec.getSchema())) {
+                DirectProtoWriter nestedCos = st.acquire(d + 1);
+                nested.writeRecord(nestedRec, nestedCos, st, d + 1, null, null);
+                cos.writeByteArray(fieldNum, nestedCos.rawBuf(), 0, nestedCos.rawCount());
+              } else {
+                com.google.protobuf.DynamicMessage msg =
+                    AvroGenericRecordToStorageApiProto.messageFromGenericRecord(
+                        nestedDescriptor, nestedRec, null, (String) null);
+                byte[] fallbackBytes = msg.toByteArray();
+                cos.writeByteArray(fieldNum, fallbackBytes, 0, fallbackBytes.length);
+              }
             };
           }
         case ARRAY:
           {
+            if (insideRepeated) {
+              throw new IllegalArgumentException("Nested arrays are not supported by BigQuery.");
+            }
+            if (!fd.isRepeated()) {
+              throw new IllegalArgumentException(
+                  "Expected repeated proto field for array " + fd.getName());
+            }
             org.apache.avro.Schema elemSchema =
                 Preconditions.checkArgumentNotNull(schema.getElementType());
-            AvroFieldWriter elemWriter = compileFieldWriter(fd, elemSchema);
+            AvroFieldWriter elemWriter = compileFieldWriter(fd, elemSchema, true);
+            String fieldName = fd.getName();
             return (v, cos, st, d) -> {
               if (v instanceof List) {
-                List<Object> list = (List<Object>) v;
+                List<@Nullable Object> list = (List<@Nullable Object>) v;
                 for (int i = 0, len = list.size(); i < len; i++) {
-                  Object elem = list.get(i);
-                  if (elem != null) {
-                    elemWriter.write(elem, cos, st, d);
+                  @Nullable Object elem = list.get(i);
+                  if (elem == null) {
+                    throw new NullPointerException("Null element in repeated field " + fieldName);
                   }
+                  elemWriter.write(elem, cos, st, d);
                 }
               } else {
-                for (Object elem : (Iterable<Object>) v) {
-                  if (elem != null) {
-                    elemWriter.write(elem, cos, st, d);
+                for (@Nullable Object elem : (Iterable<@Nullable Object>) v) {
+                  if (elem == null) {
+                    throw new NullPointerException("Null element in repeated field " + fieldName);
                   }
+                  elemWriter.write(elem, cos, st, d);
                 }
               }
             };
           }
         case MAP:
           {
+            if (insideRepeated
+                || !fd.isRepeated()
+                || fd.getType() != FieldDescriptor.Type.MESSAGE) {
+              throw new IllegalArgumentException(
+                  "Expected repeated MESSAGE proto field for map " + fd.getName());
+            }
             Descriptor entryDesc = fd.getMessageType();
             FieldDescriptor keyFd =
                 Preconditions.checkStateNotNull(entryDesc.findFieldByName("key"));
             FieldDescriptor valFd =
                 Preconditions.checkStateNotNull(entryDesc.findFieldByName("value"));
+            boolean keyRequired = keyFd.isRequired();
+            boolean valRequired = valFd.isRequired();
             AvroFieldWriter keyWriter =
                 compileFieldWriter(
-                    keyFd, org.apache.avro.Schema.create(org.apache.avro.Schema.Type.STRING));
+                    keyFd,
+                    org.apache.avro.Schema.create(org.apache.avro.Schema.Type.STRING),
+                    false);
             AvroFieldWriter valWriter =
                 compileFieldWriter(
-                    valFd, org.apache.avro.Schema.create(schema.getValueType().getType()));
+                    valFd, org.apache.avro.Schema.create(schema.getValueType().getType()), false);
+            String fieldName = fd.getName();
             return (v, cos, st, d) -> {
-              Map<CharSequence, Object> map = (Map<CharSequence, Object>) v;
-              for (Map.Entry<CharSequence, Object> entry : map.entrySet()) {
-                DirectProtoWriter entryCos = st.acquire(d + 1);
-                if (entry.getKey() != null) {
-                  keyWriter.write(entry.getKey(), entryCos, st, d + 1);
+              Map<@Nullable CharSequence, @Nullable Object> map =
+                  (Map<@Nullable CharSequence, @Nullable Object>) v;
+              for (Map.Entry<@Nullable CharSequence, @Nullable Object> entry : map.entrySet()) {
+                @Nullable CharSequence key = entry.getKey();
+                @Nullable Object val = entry.getValue();
+                if (key == null && keyRequired) {
+                  throw new NullPointerException("Null key in map field " + fieldName);
                 }
-                if (entry.getValue() != null) {
-                  valWriter.write(entry.getValue(), entryCos, st, d + 1);
+                if (val == null && valRequired) {
+                  throw new NullPointerException("Null value in map field " + fieldName);
+                }
+                DirectProtoWriter entryCos = st.acquire(d + 1);
+                if (key != null) {
+                  keyWriter.write(key, entryCos, st, d + 1);
+                }
+                if (val != null) {
+                  valWriter.write(val, entryCos, st, d + 1);
                 }
                 cos.writeByteArray(fieldNum, entryCos.rawBuf(), 0, entryCos.rawCount());
               }
             };
           }
         default:
-          return compileScalarWriter(fieldNum, schema);
+          return compileScalarWriter(fd, schema, insideRepeated);
       }
     }
 
+    private static boolean isPureAscii(byte[] bytes, int len) {
+      for (int i = 0; i < len; i++) {
+        if (bytes[i] < 0) {
+          return false;
+        }
+      }
+      return true;
+    }
+
     private static AvroFieldWriter compileScalarWriter(
-        int fieldNum, org.apache.avro.Schema schema) {
+        FieldDescriptor fd, org.apache.avro.Schema schema, boolean insideRepeated) {
+      int fieldNum = fd.getNumber();
       if (TIMESTAMP_NANOS_LOGICAL_TYPE.equals(schema.getProp("logicalType"))) {
+        requireProtoType(fd, FieldDescriptor.Type.MESSAGE, insideRepeated);
+        Descriptor msgType = fd.getMessageType();
+        @Nullable FieldDescriptor secFd = msgType.findFieldByName("seconds");
+        @Nullable FieldDescriptor picoFd = msgType.findFieldByName("picoseconds");
+        if (secFd == null
+            || picoFd == null
+            || secFd.getNumber() != 1
+            || picoFd.getNumber() != 2
+            || secFd.getType() != FieldDescriptor.Type.INT64
+            || picoFd.getType() != FieldDescriptor.Type.INT64) {
+          throw new IllegalArgumentException(
+              "Proto field " + fd.getName() + " is not a valid TimestampPicos message");
+        }
         return (v, cos, st, d) -> {
           com.google.common.base.Preconditions.checkArgument(
               v instanceof Long, "Expecting a value as Long type (timestamp-nanos).");
@@ -1676,18 +1852,23 @@ final class StorageApiDirectProtoSerializer {
       if (lt != null) {
         switch (lt.getName()) {
           case "date":
+            requireProtoType(fd, FieldDescriptor.Type.INT32, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeInt32(fieldNum, AvroGenericRecordToStorageApiProto.convertDate(v));
           case "time-micros":
+            requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeInt64(fieldNum, AvroGenericRecordToStorageApiProto.convertTime(v, true));
           case "time-millis":
+            requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeInt64(fieldNum, AvroGenericRecordToStorageApiProto.convertTime(v, false));
           case "decimal":
+            requireProtoType(fd, FieldDescriptor.Type.BYTES, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeBytes(fieldNum, AvroGenericRecordToStorageApiProto.convertDecimal(lt, v));
           case "timestamp-micros":
+            requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
             return (v, cos, st, d) -> {
               if (v instanceof Long) {
                 cos.writeInt64(fieldNum, (Long) v);
@@ -1697,6 +1878,7 @@ final class StorageApiDirectProtoSerializer {
               }
             };
           case "timestamp-millis":
+            requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
             return (v, cos, st, d) -> {
               if (v instanceof Long) {
                 cos.writeInt64(fieldNum, ((Long) v) * 1_000L);
@@ -1706,14 +1888,17 @@ final class StorageApiDirectProtoSerializer {
               }
             };
           case "local-timestamp-micros":
+            requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeInt64(
                     fieldNum, AvroGenericRecordToStorageApiProto.convertDateTime(v, true));
           case "local-timestamp-millis":
+            requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeInt64(
                     fieldNum, AvroGenericRecordToStorageApiProto.convertDateTime(v, false));
           case "uuid":
+            requireProtoType(fd, FieldDescriptor.Type.STRING, insideRepeated);
             return (v, cos, st, d) ->
                 cos.writeString(fieldNum, AvroGenericRecordToStorageApiProto.convertUUID(v));
           default:
@@ -1723,32 +1908,45 @@ final class StorageApiDirectProtoSerializer {
 
       switch (schema.getType()) {
         case LONG:
+          requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
           return (v, cos, st, d) -> cos.writeInt64(fieldNum, (Long) v);
         case INT:
+          requireProtoType(fd, FieldDescriptor.Type.INT64, insideRepeated);
           return (v, cos, st, d) -> cos.writeInt64(fieldNum, (long) (Integer) v);
         case DOUBLE:
+          requireProtoType(fd, FieldDescriptor.Type.DOUBLE, insideRepeated);
           return (v, cos, st, d) -> cos.writeDouble(fieldNum, (Double) v);
         case FLOAT:
+          requireProtoType(fd, FieldDescriptor.Type.DOUBLE, insideRepeated);
           return (v, cos, st, d) ->
               cos.writeDouble(fieldNum, Double.parseDouble(Float.toString((Float) v)));
         case BOOLEAN:
+          requireProtoType(fd, FieldDescriptor.Type.BOOL, insideRepeated);
           return (v, cos, st, d) -> cos.writeBool(fieldNum, (Boolean) v);
         case STRING:
-          // Protobuf STRING wire format is identical to raw UTF-8 length-delimited bytes!
-          // Writing Avro Utf8's backing byte[] directly avoids UTF-8 -> String -> UTF-8 round-trip.
+          requireProtoType(fd, FieldDescriptor.Type.STRING, insideRepeated);
           return (v, cos, st, d) -> {
             if (v instanceof Utf8) {
               Utf8 utf8 = (Utf8) v;
-              cos.writeByteArray(fieldNum, utf8.getBytes(), 0, utf8.getByteLength());
+              byte[] bytes = utf8.getBytes();
+              int len = utf8.getByteLength();
+              if (isPureAscii(bytes, len)) {
+                cos.writeByteArray(fieldNum, bytes, 0, len);
+              } else {
+                cos.writeString(fieldNum, utf8.toString());
+              }
             } else {
               cos.writeString(fieldNum, v.toString());
             }
           };
         case ENUM:
+          requireProtoType(fd, FieldDescriptor.Type.STRING, insideRepeated);
           return (v, cos, st, d) -> cos.writeString(fieldNum, v.toString());
         case FIXED:
+          requireProtoType(fd, FieldDescriptor.Type.BYTES, insideRepeated);
           return (v, cos, st, d) -> cos.writeByteArray(fieldNum, ((GenericData.Fixed) v).bytes());
         case BYTES:
+          requireProtoType(fd, FieldDescriptor.Type.BYTES, insideRepeated);
           return (v, cos, st, d) -> {
             if (v instanceof ByteBuffer) {
               ByteBuffer bb = (ByteBuffer) v;

@@ -44,6 +44,7 @@ cdef class ByteCountingOutputStream(OutputStream):
   cdef size_t count
 
   cpdef write(self, bytes b, bint nested=*)
+  cpdef add_byte_count(self, size_t blen, bint nested=*)
   cpdef write_var_int64(self, libc.stdint.int64_t val)
   cpdef write_var_int32(self, libc.stdint.int64_t val)
   cpdef write_byte(self, unsigned char val)

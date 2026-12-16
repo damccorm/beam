@@ -189,7 +189,8 @@ public class TableRowJsonCoderTest {
 
     java.io.ByteArrayInputStream in =
         new java.io.ByteArrayInputStream(encoded, 0, encoded.length - 1);
-    TableRow decoded = TableRowJsonCoder.of().decode(in, org.apache.beam.sdk.coders.Coder.Context.OUTER);
+    TableRow decoded =
+        TableRowJsonCoder.of().decode(in, org.apache.beam.sdk.coders.Coder.Context.OUTER);
     assertThat(decoded.get("short_ascii"), equalTo(row.get("short_ascii")));
     assertThat(decoded.get("long_ascii"), equalTo(row.get("long_ascii")));
     assertThat(decoded.get("json_quotes"), equalTo(row.get("json_quotes")));

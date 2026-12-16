@@ -457,12 +457,13 @@ public class BeamFnDataInboundObserver implements CloseableFnDataReceiver<BeamFn
 
     @Override
     public int read() {
-      if (current == null) {
+      ByteBuffer buf = current;
+      if (buf == null) {
         return -1;
       }
-      int v = current.get() & 0xFF;
+      int v = buf.get() & 0xFF;
       remainingBytes--;
-      if (!current.hasRemaining()) {
+      if (!buf.hasRemaining()) {
         advanceIfEmpty();
       }
       return v;
@@ -483,12 +484,13 @@ public class BeamFnDataInboundObserver implements CloseableFnDataReceiver<BeamFn
         return -1;
       }
       int totalRead = 0;
-      while (totalRead < len && current != null) {
-        int toRead = Math.min(len - totalRead, current.remaining());
-        current.get(b, off + totalRead, toRead);
+      ByteBuffer buf;
+      while (totalRead < len && (buf = current) != null) {
+        int toRead = Math.min(len - totalRead, buf.remaining());
+        buf.get(b, off + totalRead, toRead);
         totalRead += toRead;
         remainingBytes -= toRead;
-        if (!current.hasRemaining()) {
+        if (!buf.hasRemaining()) {
           advanceIfEmpty();
         }
       }
@@ -501,12 +503,13 @@ public class BeamFnDataInboundObserver implements CloseableFnDataReceiver<BeamFn
         return 0;
       }
       long skipped = 0;
-      while (skipped < n && current != null) {
-        int toSkip = (int) Math.min(n - skipped, current.remaining());
-        current.position(current.position() + toSkip);
+      ByteBuffer buf;
+      while (skipped < n && (buf = current) != null) {
+        int toSkip = (int) Math.min(n - skipped, buf.remaining());
+        buf.position(buf.position() + toSkip);
         skipped += toSkip;
         remainingBytes -= toSkip;
-        if (!current.hasRemaining()) {
+        if (!buf.hasRemaining()) {
           advanceIfEmpty();
         }
       }

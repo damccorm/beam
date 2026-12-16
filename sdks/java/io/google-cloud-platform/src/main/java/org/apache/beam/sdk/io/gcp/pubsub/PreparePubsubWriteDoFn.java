@@ -59,7 +59,9 @@ public class PreparePubsubWriteDoFn<InputT> extends DoFn<InputT, PubsubMessage> 
 
   private final TupleTag<PubsubMessage> outputTag;
 
-  /** Computes exact UTF-8 byte length matching {@code s.getBytes(UTF_8).length} without allocating. */
+  /**
+   * Computes exact UTF-8 byte length matching {@code s.getBytes(UTF_8).length} without allocating.
+   */
   private static int utf8EncodedLength(String s) {
     int len = s.length();
     int i = 0;

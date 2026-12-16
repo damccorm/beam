@@ -144,8 +144,7 @@ public class FnHarness {
     disableNettyLeakDetectionIfUnset(
         "io.grpc.netty.shaded.io.netty.leakDetection.level",
         "io.grpc.netty.shaded.io.netty.leakDetectionLevel");
-    disableNettyLeakDetectionIfUnset(
-        "io.netty.leakDetection.level", "io.netty.leakDetectionLevel");
+    disableNettyLeakDetectionIfUnset("io.netty.leakDetection.level", "io.netty.leakDetectionLevel");
     Function<String, @Nullable String> environmentVarGetter = System::getenv;
     main(environmentVarGetter);
   }

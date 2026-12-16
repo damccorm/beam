@@ -66,8 +66,8 @@ import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.nio.ByteBuffer;
@@ -575,6 +575,7 @@ class GcsUtilV2 {
           .maximumSize(32)
           .expireAfterAccess(5, TimeUnit.MINUTES)
           .build();
+
   private final Cache<MetricsContainer, Storage> writeMetricsStorageCache =
       CacheBuilder.newBuilder()
           .weakKeys()

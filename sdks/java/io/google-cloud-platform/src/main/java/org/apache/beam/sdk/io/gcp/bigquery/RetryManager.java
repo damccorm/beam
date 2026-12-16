@@ -23,13 +23,11 @@ import com.google.api.core.ApiFuture;
 import com.google.api.core.ApiFutureCallback;
 import com.google.api.core.ApiFutures;
 import com.google.common.collect.Queues;
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import com.google.common.util.concurrent.MoreExecutors;
 import java.time.Instant;
 import java.util.Queue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -52,9 +50,10 @@ import org.joda.time.Duration;
 class RetryManager<ResultT, ContextT extends Context<ResultT>> {
   private Queue<Operation<ResultT, ContextT>> operations;
   private final BackOff backoff;
-  private static final ExecutorService executor =
-      Executors.newCachedThreadPool(
-          new ThreadFactoryBuilder().setNameFormat("BeamBQRetryManager-%d").build());
+  // Callback.onSuccess/onFailure only records completion timestamp, evaluates the lightweight
+  // hasSucceeded predicate, and releases a CountDownLatch; running directly on the completing
+  // thread avoids cached-thread-pool SynchronousQueue handoff and park/unpark overhead per RPC.
+  private static final Executor executor = MoreExecutors.directExecutor();
 
   // Enum returned by onError indicating whether errors should be retried.
   enum RetryType {
@@ -105,6 +104,8 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
       private @Nullable ResultT result = null;
       private @Nullable Instant operationStartTime = null;
       private @Nullable Instant operationEndTime = null;
+      private long operationStartTimeMillis = Long.MIN_VALUE;
+      private long operationEndTimeMillis = Long.MIN_VALUE;
 
       public void setError(@Nullable Throwable error) {
         this.error = error;
@@ -124,18 +125,52 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
 
       public void setOperationStartTime(@Nullable Instant operationStartTime) {
         this.operationStartTime = operationStartTime;
+        this.operationStartTimeMillis = Long.MIN_VALUE;
       }
 
       public @Nullable Instant getOperationStartTime() {
+        if (operationStartTime == null && operationStartTimeMillis != Long.MIN_VALUE) {
+          operationStartTime = Instant.ofEpochMilli(operationStartTimeMillis);
+        }
         return operationStartTime;
       }
 
       public void setOperationEndTime(@Nullable Instant operationEndTime) {
         this.operationEndTime = operationEndTime;
+        this.operationEndTimeMillis = Long.MIN_VALUE;
       }
 
       public @Nullable Instant getOperationEndTime() {
+        if (operationEndTime == null && operationEndTimeMillis != Long.MIN_VALUE) {
+          operationEndTime = Instant.ofEpochMilli(operationEndTimeMillis);
+        }
         return operationEndTime;
+      }
+
+      void setOperationStartTimeMillis(long millis) {
+        this.operationStartTime = null;
+        this.operationStartTimeMillis = millis;
+      }
+
+      void setOperationEndTimeMillis(long millis) {
+        this.operationEndTime = null;
+        this.operationEndTimeMillis = millis;
+      }
+
+      long getOperationElapsedMillis() {
+        if (operationStartTime != null && operationEndTime != null) {
+          return java.time.Duration.between(operationStartTime, operationEndTime).toMillis();
+        }
+        if (operationStartTimeMillis != Long.MIN_VALUE
+            && operationEndTimeMillis != Long.MIN_VALUE) {
+          return operationEndTimeMillis - operationStartTimeMillis;
+        }
+        @Nullable Instant start = getOperationStartTime();
+        @Nullable Instant end = getOperationEndTime();
+        if (start == null || end == null) {
+          return -1L;
+        }
+        return java.time.Duration.between(start, end).toMillis();
       }
     }
 
@@ -161,8 +196,8 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
     }
 
     void run(Executor executor) {
-      this.context.setOperationStartTime(Instant.now());
-      this.context.setOperationEndTime(null);
+      this.context.setOperationStartTimeMillis(System.currentTimeMillis());
+      this.context.setOperationEndTimeMillis(Long.MIN_VALUE);
       this.future = runOperation.apply(context);
       this.callback = new Callback<>(hasSucceeded);
       ApiFutures.addCallback(future, callback, executor);
@@ -178,9 +213,9 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
   private static class Callback<ResultT> implements ApiFutureCallback<ResultT> {
     private final CountDownLatch waiter;
     private final Function<ResultT, Boolean> hasSucceeded;
-    @Nullable private Throwable failure = null;
-    boolean failed = false;
-    @Nullable Instant operationEndTime = null;
+    @Nullable private volatile Throwable failure = null;
+    private volatile boolean failed = false;
+    private volatile long operationEndTimeMillis = Long.MIN_VALUE;
 
     Callback(Function<ResultT, Boolean> hasSucceeded) {
       this.waiter = new CountDownLatch(1);
@@ -201,46 +236,35 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
 
     @Override
     public void onFailure(Throwable t) {
-      synchronized (this) {
-        operationEndTime = Instant.now();
-        failure = t;
-        failed = true;
-      }
+      operationEndTimeMillis = System.currentTimeMillis();
+      failure = t;
+      failed = true;
       waiter.countDown();
     }
 
     @Override
     public void onSuccess(ResultT result) {
-      synchronized (this) {
-        operationEndTime = Instant.now();
-        if (hasSucceeded.apply(result)) {
-          failure = null;
-        } else {
-          failure = new WrappedFailure(result);
-          failed = true;
-        }
+      operationEndTimeMillis = System.currentTimeMillis();
+      if (hasSucceeded.apply(result)) {
+        failure = null;
+      } else {
+        failure = new WrappedFailure(result);
+        failed = true;
       }
       waiter.countDown();
     }
 
     @Nullable
     Throwable getFailure() {
-      synchronized (this) {
-        return failure;
-      }
+      return failure;
     }
 
     boolean getFailed() {
-      synchronized (this) {
-        return failed;
-      }
+      return failed;
     }
 
-    @Nullable
-    Instant getOperationEndTime() {
-      synchronized (this) {
-        return operationEndTime;
-      }
+    long getOperationEndTimeMillis() {
+      return operationEndTimeMillis;
     }
   }
 
@@ -325,7 +349,7 @@ class RetryManager<ResultT, ContextT extends Context<ResultT>> {
       boolean failed = operation.await();
       @Nullable Callback<?> callback = operation.callback;
       if (callback != null) {
-        operation.context.setOperationEndTime(callback.getOperationEndTime());
+        operation.context.setOperationEndTimeMillis(callback.getOperationEndTimeMillis());
       }
       if (failed) {
         Throwable failure = Preconditions.checkStateNotNull(operation.callback).getFailure();

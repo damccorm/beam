@@ -213,7 +213,8 @@ public class AvroSink<UserT, DestinationT, OutputT>
               .apply(schema);
 
       CodecFactory wrappedCodec = wrapFastCodec(codec);
-      ChannelBufferedOutputStream bos = new ChannelBufferedOutputStream(channel, OUTPUT_BUFFER_SIZE);
+      ChannelBufferedOutputStream bos =
+          new ChannelBufferedOutputStream(channel, OUTPUT_BUFFER_SIZE);
       FastAvroOcfWriter<OutputT> fastWriter =
           tryCreateFastOcfWriter(datumWriter, wrappedCodec, schema, metadata, syncInterval, bos);
       if (fastWriter != null) {
@@ -222,8 +223,7 @@ public class AvroSink<UserT, DestinationT, OutputT>
         return;
       }
 
-      DataFileWriter<OutputT> writer =
-          new DataFileWriter<>(datumWriter).setCodec(wrappedCodec);
+      DataFileWriter<OutputT> writer = new DataFileWriter<>(datumWriter).setCodec(wrappedCodec);
       writer.setFlushOnEveryBlock(false);
       for (Map.Entry<String, Object> entry : metadata.entrySet()) {
         Object v = entry.getValue();
@@ -374,7 +374,8 @@ public class AvroSink<UserT, DestinationT, OutputT>
         return null;
       }
     }
-    return new FastAvroOcfWriter<>(fastWriter, spec, codec, codecName, schema, meta, syncInterval, out);
+    return new FastAvroOcfWriter<>(
+        fastWriter, spec, codec, codecName, schema, meta, syncInterval, out);
   }
 
   /**
@@ -627,9 +628,7 @@ public class AvroSink<UserT, DestinationT, OutputT>
             out = compressBuf;
             if (out == null || out.capacity() < needed) {
               int cap =
-                  out == null
-                      ? Math.max(needed, 128 * 1024)
-                      : Math.max(needed, out.capacity() * 2);
+                  out == null ? Math.max(needed, 128 * 1024) : Math.max(needed, out.capacity() * 2);
               if (cap > MAX_REUSE_BYTES) {
                 cap = MAX_REUSE_BYTES;
               }
@@ -643,9 +642,7 @@ public class AvroSink<UserT, DestinationT, OutputT>
           }
           byte[] inArr = in.array();
           int size =
-              (int)
-                  checkStateNotNull(COMPRESS)
-                      .invokeExact(inArr, offset, len, out.array(), 0);
+              (int) checkStateNotNull(COMPRESS).invokeExact(inArr, offset, len, out.array(), 0);
           crc32.reset();
           crc32.update(inArr, offset, len);
           out.putInt(size, (int) crc32.getValue());
@@ -659,7 +656,8 @@ public class AvroSink<UserT, DestinationT, OutputT>
       }
 
       @Override
-      @SuppressWarnings("ByteBufferBackingArray") // decompressBuf/Alt are always ByteBuffer.allocate
+      @SuppressWarnings(
+          "ByteBufferBackingArray") // decompressBuf/Alt are always ByteBuffer.allocate
       public ByteBuffer decompress(ByteBuffer in) throws IOException {
         try {
           int offset = in.arrayOffset() + in.position();
@@ -696,8 +694,7 @@ public class AvroSink<UserT, DestinationT, OutputT>
           }
           int size =
               (int)
-                  checkStateNotNull(UNCOMPRESS)
-                      .invokeExact(inArr, offset, compLen, out.array(), 0);
+                  checkStateNotNull(UNCOMPRESS).invokeExact(inArr, offset, compLen, out.array(), 0);
           out.limit(size);
           crc32.reset();
           crc32.update(out.array(), 0, size);

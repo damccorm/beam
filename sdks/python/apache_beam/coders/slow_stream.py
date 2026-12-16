@@ -104,6 +104,11 @@ class ByteCountingOutputStream(OutputStream):
       self.write_var_int64(blen)
     self.count += blen
 
+  def add_byte_count(self, blen: int, nested: bool = False) -> None:
+    if nested:
+      self.write_var_int64(blen)
+    self.count += blen
+
   def write_byte(self, _):
     self.count += 1
 

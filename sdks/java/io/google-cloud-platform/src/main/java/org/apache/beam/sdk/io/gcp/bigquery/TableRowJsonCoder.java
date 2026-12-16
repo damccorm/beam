@@ -100,11 +100,11 @@ public class TableRowJsonCoder extends AtomicCoder<TableRow> {
   private static final int ASCII_SWAR_MIN_LEN = 16;
 
   /**
-   * 10-op SWAR detector over 8 ISO-8859-1 bytes packed in a little-endian {@code long}. When
-   * masked with {@code 0x8080808080808080L}, returns non-zero if and only if any byte is outside
-   * printable ASCII ({@code < 0x20} or {@code >= 0x80}), or equals {@code '"'} ({@code 0x22}),
-   * {@code '\\'} ({@code 0x5C}), or {@code '?'} ({@code 0x3F}, which also catches any character
-   * {@code >= 0x100} or surrogate replaced by {@link StandardCharsets#ISO_8859_1}).
+   * 10-op SWAR detector over 8 ISO-8859-1 bytes packed in a little-endian {@code long}. When masked
+   * with {@code 0x8080808080808080L}, returns non-zero if and only if any byte is outside printable
+   * ASCII ({@code < 0x20} or {@code >= 0x80}), or equals {@code '"'} ({@code 0x22}), {@code '\\'}
+   * ({@code 0x5C}), or {@code '?'} ({@code 0x3F}, which also catches any character {@code >= 0x100}
+   * or surrogate replaced by {@link StandardCharsets#ISO_8859_1}).
    *
    * <p>Because {@code w} itself is OR-ed in (catching all bytes with bit 7 set), every remaining
    * byte is in {@code 0x00..0x7F}, so the Mycroft {@code & ~x} masking terms are unnecessary.
@@ -720,9 +720,7 @@ public class TableRowJsonCoder extends AtomicCoder<TableRow> {
             return null;
           }
           byte[] rawJson =
-              json instanceof LazyJsonMap
-                  ? ((LazyJsonMap) json).rawJsonWithoutNullValues()
-                  : null;
+              json instanceof LazyJsonMap ? ((LazyJsonMap) json).rawJsonWithoutNullValues() : null;
           if (rawJson != null) {
             if (!b.writeRawBytes(rawJson)) {
               return null;

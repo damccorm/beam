@@ -279,8 +279,7 @@ public class ParquetIOTest implements Serializable {
         org.junit.Assert.assertArrayEquals(fileBytes, readBack);
         byte[] tail = inputFile.extractFooterTail();
         org.junit.Assert.assertNotNull(tail);
-        org.junit.Assert.assertArrayEquals(
-            java.util.Arrays.copyOfRange(fileBytes, 4, 16), tail);
+        org.junit.Assert.assertArrayEquals(java.util.Arrays.copyOfRange(fileBytes, 4, 16), tail);
       }
     }
   }
@@ -308,7 +307,8 @@ public class ParquetIOTest implements Serializable {
   @Test
   public void testComputeDenseRowGroupSpan() {
     long mib = 1024L * 1024;
-    // Dense projection (like B6B): [4, 3M) + 1M gap + [4M, 20M) = 19M/20M (95%), trailing 8M skipped.
+    // Dense projection (like B6B): [4, 3M) + 1M gap + [4M, 20M) = 19M/20M (95%), trailing 8M
+    // skipped.
     org.apache.parquet.hadoop.metadata.BlockMetaData dense =
         new org.apache.parquet.hadoop.metadata.BlockMetaData();
     dense.addColumn(makeChunk("a", 4L, 3 * mib));

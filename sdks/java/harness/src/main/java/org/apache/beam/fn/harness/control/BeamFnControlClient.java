@@ -19,18 +19,9 @@ package org.apache.beam.fn.harness.control;
 
 import static com.google.common.base.Throwables.getStackTraceAsString;
 
-import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import java.util.EnumMap;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import org.apache.beam.fn.harness.logging.BeamFnLoggingMDC;
 import org.apache.beam.fn.harness.state.WorkCancelledException;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
@@ -99,182 +90,40 @@ public class BeamFnControlClient {
   }
 
   private static final Object COMPLETED = new Object();
-  private static final int TARGET_BUNDLE_DRAINERS =
-      Math.max(2, Runtime.getRuntime().availableProcessors());
-  private static final long OVERFLOW_DELAY_MS = 1L;
-  private static final ScheduledExecutorService OVERFLOW_SCHEDULER =
-      Executors.newSingleThreadScheduledExecutor(
-          new ThreadFactoryBuilder()
-              .setDaemon(true)
-              .setNameFormat("beam-fn-control-overflow-%d")
-              .build());
 
   /**
    * A {@link StreamObserver} for the inbound stream that completes the future on stream
    * termination.
-   *
-   * <p>{@code PROCESS_BUNDLE} bursts are queued into a lock-free {@link ConcurrentLinkedQueue} and
-   * drained by up to {@link #TARGET_BUNDLE_DRAINERS} active workers before returning to the
-   * executor, avoiding per-bundle {@code SynchronousQueue} park/unpark futex storms on tiny
-   * streaming bundles. If active drainers stall for {@link #OVERFLOW_DELAY_MS} (e.g. blocked on
-   * I/O), additional drainers are spawned exponentially so unbounded concurrency and deadlock
-   * freedom are preserved. Non-{@code PROCESS_BUNDLE} control requests (progress, split, register,
-   * finalize) are always dispatched immediately to {@code executor}.
    */
   private class InboundObserver implements StreamObserver<BeamFnApi.InstructionRequest> {
     private final Executor executor;
-    private final ConcurrentLinkedQueue<BeamFnApi.InstructionRequest> pendingBundles =
-        new ConcurrentLinkedQueue<>();
-    private final AtomicInteger pendingBundleCount = new AtomicInteger();
-    private final AtomicInteger activeDrainers = new AtomicInteger();
-    private final AtomicLong dequeuedBundles = new AtomicLong();
-    private final AtomicBoolean overflowScheduled = new AtomicBoolean();
-    private final Runnable drainTask = this::drainBundles;
 
     InboundObserver(Executor executorService) {
       this.executor = executorService;
     }
 
-    private void processRequest(BeamFnApi.InstructionRequest request) {
-      try {
-        // Ensure that we set and clear the MDC since processing the request occurs in a worker
-        // thread.
-        BeamFnLoggingMDC.setInstructionId(request.getInstructionId());
-        BeamFnApi.InstructionResponse response = delegateOnInstructionRequestType(request);
-        sendInstructionResponse(response);
-      } catch (Error e) {
-        sendErrorResponse(e);
-        throw e;
-      } finally {
-        BeamFnLoggingMDC.reset();
-      }
-    }
-
-    private boolean tryAcquireDrainerSlot(boolean requireBacklog) {
-      while (true) {
-        int active = activeDrainers.get();
-        if (active >= TARGET_BUNDLE_DRAINERS) {
-          return false;
-        }
-        // Always spawn the first drainer immediately. For additional drainers, require queued
-        // backlog (> active) so tiny 2-bundle bursts are drained by the already-running worker
-        // instead of paying SynchronousQueue unpark/parkNanos for a second worker that wakes up to
-        // an empty queue. Blocked drainers are still rescued by the 1 ms overflow timer.
-        if (requireBacklog && active > 0 && pendingBundleCount.get() <= active) {
-          return false;
-        }
-        if (activeDrainers.compareAndSet(active, active + 1)) {
-          return true;
-        }
-      }
-    }
-
-    private void maybeSpawnDrainer() {
-      if (tryAcquireDrainerSlot(true)) {
-        try {
-          executor.execute(drainTask);
-        } catch (Throwable t) {
-          activeDrainers.decrementAndGet();
-          throw t;
-        }
-      } else {
-        scheduleOverflowCheck();
-      }
-    }
-
-    @SuppressWarnings("FutureReturnValueIgnored")
-    private void scheduleOverflowCheck() {
-      if (overflowScheduled.compareAndSet(false, true)) {
-        final long snapshot = dequeuedBundles.get();
-        OVERFLOW_SCHEDULER.schedule(
-            () -> checkOverflow(snapshot), OVERFLOW_DELAY_MS, TimeUnit.MILLISECONDS);
-      }
-    }
-
-    private void checkOverflow(long snapshot) {
-      overflowScheduled.set(false);
-      int queued = pendingBundleCount.get();
-      if (queued <= 0 || pendingBundles.isEmpty()) {
-        return;
-      }
-      int active = activeDrainers.get();
-      long dequeued = dequeuedBundles.get();
-      // Only grow past TARGET_BUNDLE_DRAINERS when existing drainers are stalled or falling behind.
-      if (active == 0
-          || dequeued == snapshot
-          || (queued > active * 2 && (dequeued - snapshot) < active)) {
-        int toSpawn = Math.min(queued, Math.max(1, active));
-        for (int i = 0; i < toSpawn && !pendingBundles.isEmpty(); i++) {
-          activeDrainers.incrementAndGet();
-          try {
-            executor.execute(drainTask);
-          } catch (RejectedExecutionException e) {
-            activeDrainers.decrementAndGet();
-            return;
-          } catch (Throwable t) {
-            activeDrainers.decrementAndGet();
-            throw t;
-          }
-        }
-      }
-      if (!pendingBundles.isEmpty()) {
-        scheduleOverflowCheck();
-      }
-    }
-
-    private void drainBundles() {
-      boolean holdingSlot = true;
-      try {
-        while (true) {
-          BeamFnApi.InstructionRequest req = pendingBundles.poll();
-          if (req != null) {
-            pendingBundleCount.decrementAndGet();
-            dequeuedBundles.incrementAndGet();
-            processRequest(req);
-            continue;
-          }
-          activeDrainers.decrementAndGet();
-          holdingSlot = false;
-          if (pendingBundles.isEmpty()) {
-            return;
-          }
-          if (tryAcquireDrainerSlot(false)) {
-            holdingSlot = true;
-            continue;
-          }
-          scheduleOverflowCheck();
-          return;
-        }
-      } finally {
-        if (holdingSlot) {
-          activeDrainers.decrementAndGet();
-          if (!pendingBundles.isEmpty()) {
-            try {
-              maybeSpawnDrainer();
-            } catch (RejectedExecutionException ignored) {
-              // Executor shutting down.
-            }
-          }
-        }
-      }
-    }
-
     @Override
     public void onNext(BeamFnApi.InstructionRequest request) {
-      if (LOG.isDebugEnabled()) {
-        try {
-          BeamFnLoggingMDC.setInstructionId(request.getInstructionId());
-          LOG.debug("Received InstructionRequest {}", request);
-        } finally {
-          BeamFnLoggingMDC.reset();
-        }
-      }
-      if (request.getRequestCase() == BeamFnApi.InstructionRequest.RequestCase.PROCESS_BUNDLE) {
-        pendingBundles.offer(request);
-        pendingBundleCount.incrementAndGet();
-        maybeSpawnDrainer();
-      } else {
-        executor.execute(() -> processRequest(request));
+      try {
+        BeamFnLoggingMDC.setInstructionId(request.getInstructionId());
+        LOG.debug("Received InstructionRequest {}", request);
+        executor.execute(
+            () -> {
+              try {
+                // Ensure that we set and clear the MDC since processing the request will occur
+                // in a separate thread.
+                BeamFnLoggingMDC.setInstructionId(request.getInstructionId());
+                BeamFnApi.InstructionResponse response = delegateOnInstructionRequestType(request);
+                sendInstructionResponse(response);
+              } catch (Error e) {
+                sendErrorResponse(e);
+                throw e;
+              } finally {
+                BeamFnLoggingMDC.reset();
+              }
+            });
+      } finally {
+        BeamFnLoggingMDC.reset();
       }
     }
 

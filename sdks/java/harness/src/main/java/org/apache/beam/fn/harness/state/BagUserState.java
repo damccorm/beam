@@ -18,6 +18,7 @@
 package org.apache.beam.fn.harness.state;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 
 import com.google.common.collect.Iterables;
 import com.google.common.math.LongMath;
@@ -79,22 +80,13 @@ public class BagUserState<T> {
     this.newValues = new ArrayList<>();
   }
 
-  void checkNotClosed() {
-    if (isClosed) {
-      throw new IllegalStateException(
-          String.format(
-              "Bag user state is no longer usable because it is closed for %s",
-              request.getStateKey()));
-    }
-  }
-
   public PrefetchableIterable<T> get() {
-    checkNotClosed();
+    checkState(
+        !isClosed,
+        "Bag user state is no longer usable because it is closed for %s",
+        request.getStateKey());
     if (isCleared) {
       // If we were cleared we should disregard old values.
-      if (newValues.isEmpty()) {
-        return PrefetchableIterables.emptyIterable();
-      }
       return PrefetchableIterables.limit(Collections.unmodifiableList(newValues), newValues.size());
     } else if (newValues.isEmpty()) {
       // If we have no new values then just return the old values.
@@ -105,12 +97,18 @@ public class BagUserState<T> {
   }
 
   public void append(T t) {
-    checkNotClosed();
+    checkState(
+        !isClosed,
+        "Bag user state is no longer usable because it is closed for %s",
+        request.getStateKey());
     newValues.add(t);
   }
 
   public void clear() {
-    checkNotClosed();
+    checkState(
+        !isClosed,
+        "Bag user state is no longer usable because it is closed for %s",
+        request.getStateKey());
     isCleared = true;
     if (!newValues.isEmpty()) {
       newValues = new ArrayList<>();
@@ -119,7 +117,10 @@ public class BagUserState<T> {
 
   @SuppressWarnings("FutureReturnValueIgnored")
   public void asyncClose() throws Exception {
-    checkNotClosed();
+    checkState(
+        !isClosed,
+        "Bag user state is no longer usable because it is closed for %s",
+        request.getStateKey());
     isClosed = true;
     if (!isCleared && newValues.isEmpty()) {
       return;

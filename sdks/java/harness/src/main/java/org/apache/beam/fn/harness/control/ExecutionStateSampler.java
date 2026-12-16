@@ -327,13 +327,6 @@ public class ExecutionStateSampler {
     // Tracks whether monitoring data was reported since the last reset.
     // Volatile because updateIntermediateMonitoringData can be called from a progress thread.
     private volatile boolean monitoringReported = false;
-    // True once every ExecutionStateImpl in executionStates has been reported at least once (so
-    // each has hasReportedValue == true). Reset to false when create() adds a new state.
-    private volatile boolean allStatesReportedOnce = false;
-    // True if takeSample() credited any ExecutionStateImpl since the last reset() that cleared all
-    // states. Allows skipping per-state synchronized updateMonitoringData() and reset() loops on
-    // the ~99.9% of short streaming bundles that receive no sampler tick.
-    private volatile boolean sampledSinceLastReset = false;
     // Read and written by the ExecutionStateSampler thread
     private long transitionsAtLastSample;
 
@@ -384,7 +377,6 @@ public class ExecutionStateSampler {
               stateName,
               metricsContainerRegistry.getContainer(ptransformId));
       executionStates.add(newState);
-      allStatesReportedOnce = false;
       return newState;
     }
 
@@ -399,7 +391,6 @@ public class ExecutionStateSampler {
       ExecutionStateImpl currentExecutionState = currentStateLazy.get();
       if (currentExecutionState != null) {
         currentExecutionState.takeSample(millisSinceLastSample);
-        sampledSinceLastReset = true;
       }
 
       long transitionsAtThisSample = numTransitionsLazy.get();
@@ -645,25 +636,17 @@ public class ExecutionStateSampler {
     @Override
     public void updateIntermediateMonitoringData(Map<String, ByteString> monitoringData) {
       this.monitoringReported = true;
-      if (allStatesReportedOnce && !sampledSinceLastReset) {
-        return;
-      }
       for (int i = 0, size = executionStates.size(); i < size; i++) {
         executionStates.get(i).updateMonitoringData(monitoringData);
       }
-      this.allStatesReportedOnce = true;
     }
 
     @Override
     public void updateFinalMonitoringData(Map<String, ByteString> monitoringData) {
       this.monitoringReported = true;
-      if (allStatesReportedOnce && !sampledSinceLastReset) {
-        return;
-      }
       for (int i = 0, size = executionStates.size(); i < size; i++) {
         executionStates.get(i).updateMonitoringData(monitoringData);
       }
-      this.allStatesReportedOnce = true;
     }
 
     /**
@@ -684,12 +667,9 @@ public class ExecutionStateSampler {
       if (wasReported) {
         this.monitoringReported = false;
       }
-      if ((deactivated || wasReported) && (!allStatesReportedOnce || sampledSinceLastReset)) {
+      if (deactivated || wasReported) {
         for (int i = 0, size = executionStates.size(); i < size; i++) {
           executionStates.get(i).reset();
-        }
-        if (allStatesReportedOnce) {
-          sampledSinceLastReset = false;
         }
       }
       this.processBundleId.lazySet(null);

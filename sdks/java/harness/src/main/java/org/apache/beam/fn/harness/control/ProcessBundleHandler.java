@@ -729,10 +729,11 @@ public class ProcessBundleHandler {
       throws Exception {
     Map<String, ByteString> monitoringData = new HashMap<>(32);
     // Extract MonitoringInfos that come from the metrics container registry.
-    bundleProcessor
-        .getStateTracker()
-        .getMetricsContainerRegistry()
-        .populateMonitoringData(shortIds, monitoringData);
+    monitoringData.putAll(
+        bundleProcessor
+            .getStateTracker()
+            .getMetricsContainerRegistry()
+            .getMonitoringData(shortIds));
     // Add any additional monitoring infos that the "runners" report explicitly.
     bundleProcessor
         .getBundleProgressReporterAndRegistrar()
@@ -744,10 +745,11 @@ public class ProcessBundleHandler {
       throws Exception {
     HashMap<String, ByteString> monitoringData = new HashMap<>(32);
     // Extract MonitoringInfos that come from the metrics container registry.
-    bundleProcessor
-        .getStateTracker()
-        .getMetricsContainerRegistry()
-        .populateMonitoringData(shortIds, monitoringData);
+    monitoringData.putAll(
+        bundleProcessor
+            .getStateTracker()
+            .getMetricsContainerRegistry()
+            .getMonitoringData(shortIds));
     // Add any additional monitoring infos that the "runners" report explicitly.
     bundleProcessor
         .getBundleProgressReporterAndRegistrar()

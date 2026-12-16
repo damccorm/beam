@@ -49,12 +49,6 @@ public class MetricsMap<K, T> implements Serializable {
 
   private final Factory<K, T> factory;
   private final ConcurrentMap<K, T> metrics = new ConcurrentHashMap<>();
-  // MetricsMap is append-only (no remove/clear); track emptiness with a single volatile boolean to
-  // avoid ConcurrentHashMap.sumCount() on empty maps during per-bundle monitoring collection.
-  private volatile boolean nonEmpty = false;
-  // Lazily rebuilt interleaved [k0, v0, k1, v1, ...] snapshot of the append-only metrics map to
-  // avoid ConcurrentHashMap.forEach Traverser allocation and bucket scans on every bundle.
-  private transient volatile Object @Nullable [] entrySnapshot;
 
   public MetricsMap(Factory<K, T> factory) {
     this.factory = factory;
@@ -64,33 +58,10 @@ public class MetricsMap<K, T> implements Serializable {
   public T get(K key) {
     T metric = metrics.get(key);
     if (metric == null) {
-      T candidate = factory.createInstance(key);
-      synchronized (this) {
-        metric = MoreObjects.firstNonNull(metrics.putIfAbsent(key, candidate), candidate);
-        entrySnapshot = null;
-        nonEmpty = true;
-      }
+      metric = factory.createInstance(key);
+      metric = MoreObjects.firstNonNull(metrics.putIfAbsent(key, metric), metric);
     }
     return metric;
-  }
-
-  Object[] snapshot() {
-    Object[] snap = entrySnapshot;
-    if (snap == null) {
-      synchronized (this) {
-        snap = entrySnapshot;
-        if (snap == null) {
-          snap = new Object[metrics.size() * 2];
-          int i = 0;
-          for (Map.Entry<K, T> entry : metrics.entrySet()) {
-            snap[i++] = entry.getKey();
-            snap[i++] = entry.getValue();
-          }
-          entrySnapshot = snap;
-        }
-      }
-    }
-    return snap;
   }
 
   /** Get the value associated with the given key, if it exists. */
@@ -108,33 +79,17 @@ public class MetricsMap<K, T> implements Serializable {
     return Iterables.unmodifiableIterable(metrics.values());
   }
 
-  /** Returns whether this {@link MetricsMap} has no entries. */
-  public boolean isEmpty() {
-    return !nonEmpty;
-  }
-
   /** Operates on each value in the metric map. * */
-  @SuppressWarnings("unchecked")
   public void forEachValue(Consumer<T> c) {
-    if (!nonEmpty) {
-      return;
-    }
-    Object[] snap = snapshot();
-    for (int i = 1; i < snap.length; i += 2) {
-      c.accept((T) snap[i]);
-    }
+    metrics.forEach(
+        (k, v) -> {
+          c.accept(v);
+        });
   }
 
   /** Operates on each entry in the metric map. * */
-  @SuppressWarnings("unchecked")
   public void forEach(BiConsumer<K, T> c) {
-    if (!nonEmpty) {
-      return;
-    }
-    Object[] snap = snapshot();
-    for (int i = 0; i < snap.length; i += 2) {
-      c.accept((K) snap[i], (T) snap[i + 1]);
-    }
+    metrics.forEach(c);
   }
 
   @Override

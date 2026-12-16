@@ -986,6 +986,10 @@ public class StateFetchingIterators {
         break;
       }
 
+      if (head == null) {
+        throw new IllegalStateException("Expected pending chunk");
+      }
+
       StateResponse stateResponse;
       try {
         stateResponse = head.future.get();

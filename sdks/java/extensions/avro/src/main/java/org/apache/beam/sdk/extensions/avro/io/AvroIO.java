@@ -31,7 +31,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import java.io.IOException;
 import java.io.Serializable;
-import java.nio.channels.Channels;
 import java.nio.channels.WritableByteChannel;
 import java.util.Map;
 import java.util.Optional;
@@ -46,6 +45,8 @@ import org.apache.avro.io.DatumWriter;
 import org.apache.avro.io.Encoder;
 import org.apache.avro.reflect.ReflectData;
 import org.apache.avro.reflect.ReflectDatumWriter;
+import org.apache.avro.specific.SpecificDatumWriter;
+import org.apache.avro.specific.SpecificRecord;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.CoderRegistry;
@@ -2048,7 +2049,7 @@ public class AvroIO {
 
     public FormattedDatumWriter(Schema schema, RecordFormatter<ElementT> formatter) {
       this.formatter = formatter;
-      this.writer = new GenericDatumWriter<>(schema);
+      this.writer = new FastGenericDatumWriter<>(schema);
       this.root = schema;
     }
 
@@ -2174,11 +2175,51 @@ public class AvroIO {
       return toBuilder().setDatumWriterFactory(datumWriterFactory).build();
     }
 
+    private static final int OUTPUT_BUFFER_SIZE = 256 * 1024;
     private transient @Nullable DataFileWriter<ElementT> writer;
+    private transient java.io.@Nullable OutputStream bufferedOut;
+    private transient @Nullable Schema cachedSchema;
+
+    private static final class FastDispatchDatumWriter<T> implements DatumWriter<T> {
+      private Schema schema;
+      private @Nullable DatumWriter<T> delegate;
+
+      FastDispatchDatumWriter(Schema schema) {
+        this.schema = schema;
+      }
+
+      @Override
+      public void setSchema(Schema schema) {
+        this.schema = schema;
+        if (delegate != null) {
+          delegate.setSchema(schema);
+        }
+      }
+
+      @Override
+      public void write(T datum, Encoder out) throws IOException {
+        DatumWriter<T> w = delegate;
+        if (w == null) {
+          if (datum instanceof SpecificRecord) {
+            w = new SpecificDatumWriter<>(schema);
+          } else if (datum instanceof IndexedRecord) {
+            w = new FastGenericDatumWriter<>(schema);
+          } else {
+            w = new ReflectDatumWriter<>(schema);
+          }
+          delegate = w;
+        }
+        w.write(datum, out);
+      }
+    }
 
     @Override
     public void open(WritableByteChannel channel) throws IOException {
-      Schema schema = new Schema.Parser().parse(getJsonSchema());
+      Schema schema = cachedSchema;
+      if (schema == null) {
+        schema = new Schema.Parser().parse(getJsonSchema());
+        cachedSchema = schema;
+      }
       RecordFormatter<ElementT> recordFormatter = getRecordFormatter();
       AvroSink.DatumWriterFactory<ElementT> datumWriterFactory = getDatumWriterFactory();
       DatumWriter<ElementT> datumWriter;
@@ -2187,10 +2228,11 @@ public class AvroIO {
       } else if (datumWriterFactory != null) {
         datumWriter = datumWriterFactory.apply(schema);
       } else {
-        datumWriter = new ReflectDatumWriter<>(schema);
+        datumWriter = new FastDispatchDatumWriter<>(schema);
       }
       DataFileWriter<ElementT> dataFileWriter = new DataFileWriter<>(datumWriter);
-      dataFileWriter.setCodec(getCodec().getCodec());
+      dataFileWriter.setCodec(AvroSink.wrapFastCodec(getCodec().getCodec()));
+      dataFileWriter.setFlushOnEveryBlock(false);
       for (Map.Entry<String, Object> entry : getMetadata().entrySet()) {
         Object v = entry.getValue();
         if (v instanceof String) {
@@ -2205,7 +2247,10 @@ public class AvroIO {
                   + v.getClass().getSimpleName());
         }
       }
-      dataFileWriter.create(schema, Channels.newOutputStream(channel));
+      java.io.OutputStream bos =
+          AvroSink.newBufferedChannelOutputStream(channel, OUTPUT_BUFFER_SIZE);
+      dataFileWriter.create(schema, bos);
+      bufferedOut = bos;
       writer = dataFileWriter;
     }
 
@@ -2216,7 +2261,16 @@ public class AvroIO {
 
     @Override
     public void flush() throws IOException {
-      writer().flush();
+      DataFileWriter<ElementT> w = writer;
+      if (w != null) {
+        w.close();
+        writer = null;
+      }
+      java.io.OutputStream bos = bufferedOut;
+      if (bos != null) {
+        bos.flush();
+        bufferedOut = null;
+      }
     }
 
     private DataFileWriter<ElementT> writer() {

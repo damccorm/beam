@@ -467,14 +467,52 @@ public class AvroCoder<T> extends CustomCoder<T> {
     return datumFactory instanceof AvroDatumFactory.ReflectDatumFactory;
   }
 
+  // Wrapper that forwards writes to a target OutputStream while suppressing flush() so Avro's
+  // BufferedBinaryEncoder can flush its own internal buffer into outStream without flushing
+  // outStream itself.
+  private static final class NonFlushingOutputStream extends OutputStream {
+    private @Nullable OutputStream delegate;
+
+    void setDelegate(OutputStream delegate) {
+      this.delegate = delegate;
+    }
+
+    void clearDelegate() {
+      this.delegate = null;
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      checkNotNull(delegate).write(b);
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      checkNotNull(delegate).write(b, off, len);
+    }
+
+    @Override
+    public void flush() {
+      // Intentionally no-op: only flush Avro's internal encoder buffer.
+    }
+  }
+
+  private static final ThreadLocal<NonFlushingOutputStream> NON_FLUSHING_OUT =
+      ThreadLocal.withInitial(NonFlushingOutputStream::new);
+
   @Override
   public void encode(T value, OutputStream outStream) throws IOException {
-    // Get a BinaryEncoder instance from the ThreadLocal cache and attempt to reuse it.
-    BinaryEncoder encoderInstance = ENCODER_FACTORY.directBinaryEncoder(outStream, encoder.get());
-    // Save the potentially-new instance for reuse later.
-    encoder.set(encoderInstance);
-    datumWriter.write(value, encoderInstance);
-    // Direct binary encoder does not buffer any data and need not be flushed.
+    NonFlushingOutputStream wrapper = NON_FLUSHING_OUT.get();
+    wrapper.setDelegate(outStream);
+    try {
+      // Get a buffered BinaryEncoder from the ThreadLocal cache and reuse it.
+      BinaryEncoder encoderInstance = ENCODER_FACTORY.binaryEncoder(wrapper, encoder.get());
+      encoder.set(encoderInstance);
+      datumWriter.write(value, encoderInstance);
+      encoderInstance.flush();
+    } finally {
+      wrapper.clearDelegate();
+    }
   }
 
   @Override

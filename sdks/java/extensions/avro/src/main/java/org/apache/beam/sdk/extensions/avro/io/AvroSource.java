@@ -32,6 +32,7 @@ import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
+import java.lang.reflect.Field;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -41,8 +42,10 @@ import java.util.Optional;
 import java.util.WeakHashMap;
 import javax.annotation.concurrent.GuardedBy;
 import org.apache.avro.Schema;
+import org.apache.avro.file.Codec;
 import org.apache.avro.file.DataFileConstants;
 import org.apache.avro.file.DataFileReader;
+import org.apache.avro.file.DataFileStream;
 import org.apache.avro.file.SeekableInput;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.io.BinaryDecoder;
@@ -642,32 +645,99 @@ public class AvroSource<T> extends BlockBasedSource<T> {
 
     private static class SeekableChannelInput implements SeekableInput {
 
+      private static final int READ_BUFFER_SIZE = 256 * 1024;
       private final SeekableByteChannel channel;
-      private final InputStream input;
+      private final byte[] buf = new byte[READ_BUFFER_SIZE];
+      private final ByteBuffer byteBuf = ByteBuffer.wrap(buf);
+      private long bufStart = -1L;
+      private int bufPos = 0;
+      private int bufLimit = 0;
+      private long logicalPos = 0L;
+      private long channelPos = 0L;
+      private long cachedLength = -1L;
 
       SeekableChannelInput(SeekableByteChannel channel) {
         this.channel = channel;
-        this.input = Channels.newInputStream(channel);
+        try {
+          this.logicalPos = channel.position();
+          this.channelPos = this.logicalPos;
+        } catch (IOException ignored) {
+          this.logicalPos = 0L;
+          this.channelPos = 0L;
+        }
       }
 
       @Override
       public void seek(long p) throws IOException {
-        channel.position(p);
+        if (p == logicalPos) {
+          return;
+        }
+        if (bufStart >= 0 && p >= bufStart && p <= bufStart + bufLimit) {
+          bufPos = (int) (p - bufStart);
+          logicalPos = p;
+          return;
+        }
+        bufStart = -1L;
+        bufPos = 0;
+        bufLimit = 0;
+        logicalPos = p;
       }
 
       @Override
-      public long tell() throws IOException {
-        return channel.position();
+      public long tell() {
+        return logicalPos;
       }
 
       @Override
       public long length() throws IOException {
-        return channel.size();
+        if (cachedLength < 0) {
+          cachedLength = channel.size();
+        }
+        return cachedLength;
       }
 
       @Override
       public int read(byte[] b, int off, int len) throws IOException {
-        return input.read(b, off, len);
+        if (len == 0) {
+          return 0;
+        }
+        int avail = bufLimit - bufPos;
+        if (avail > 0) {
+          int toCopy = Math.min(len, avail);
+          System.arraycopy(buf, bufPos, b, off, toCopy);
+          bufPos += toCopy;
+          logicalPos += toCopy;
+          return toCopy;
+        }
+        if (channelPos != logicalPos) {
+          channel.position(logicalPos);
+          channelPos = logicalPos;
+        }
+        if (len >= READ_BUFFER_SIZE) {
+          bufStart = -1L;
+          bufPos = 0;
+          bufLimit = 0;
+          int n = channel.read(ByteBuffer.wrap(b, off, len));
+          if (n > 0) {
+            logicalPos += n;
+            channelPos += n;
+          }
+          return n;
+        }
+        byteBuf.clear();
+        int n = channel.read(byteBuf);
+        if (n <= 0) {
+          return n;
+        }
+        bufStart = logicalPos;
+        bufPos = 0;
+        bufLimit = n;
+        channelPos += n;
+        int toCopy = Math.min(len, n);
+        System.arraycopy(buf, 0, b, off, toCopy);
+        bufPos = toCopy;
+        logicalPos += toCopy;
+        return toCopy;
       }
 
       @Override
@@ -687,11 +757,11 @@ public class AvroSource<T> extends BlockBasedSource<T> {
 
     // Offset of the current block.
     @GuardedBy("progressLock")
-    private long currentBlockOffset = 0;
+    private volatile long currentBlockOffset = 0;
 
     // Size of the current block.
     @GuardedBy("progressLock")
-    private long currentBlockSizeBytes = 0;
+    private volatile long currentBlockSizeBytes = 0;
 
     /** Reads Avro records of type {@code T} from the specified source. */
     public AvroReader(AvroSource<T> source) {
@@ -743,17 +813,15 @@ public class AvroSource<T> extends BlockBasedSource<T> {
     }
 
     @Override
+    @SuppressWarnings("GuardedBy")
     public long getCurrentBlockOffset() {
-      synchronized (progressLock) {
-        return currentBlockOffset;
-      }
+      return currentBlockOffset;
     }
 
     @Override
+    @SuppressWarnings("GuardedBy")
     public long getCurrentBlockSize() {
-      synchronized (progressLock) {
-        return currentBlockSizeBytes;
-      }
+      return currentBlockSizeBytes;
     }
 
     @Override
@@ -794,6 +862,7 @@ public class AvroSource<T> extends BlockBasedSource<T> {
               readerSchema);
 
       DataFileReader<?> fileReader = new DataFileReader<>(seekableChannelInput, reader);
+      tryInstallFastSnappyCodec(fileReader);
 
       long startOffset = getCurrentSource().getStartOffset();
       if (startOffset != 0) {
@@ -815,6 +884,39 @@ public class AvroSource<T> extends BlockBasedSource<T> {
     private static <X> DatumReader<X> newDatumReader(
         DatumReaderFactory<X> factory, @Nullable Schema schema) {
       return factory.apply(schema, schema);
+    }
+
+    private static final @Nullable Field DATA_FILE_STREAM_CODEC_FIELD =
+        findDataFileStreamCodecField();
+
+    private static @Nullable Field findDataFileStreamCodecField() {
+      try {
+        Field f = DataFileStream.class.getDeclaredField("codec");
+        f.setAccessible(true);
+        return f;
+      } catch (Throwable t) {
+        return null;
+      }
+    }
+
+    /**
+     * Replaces Avro's per-block-allocating {@code SnappyCodec} on {@code fileReader} with a
+     * double-buffered instance that reuses decompression buffers while still verifying CRC32.
+     */
+    private static void tryInstallFastSnappyCodec(DataFileReader<?> fileReader) {
+      if (DATA_FILE_STREAM_CODEC_FIELD == null
+          || !DataFileConstants.SNAPPY_CODEC.equals(
+              fileReader.getMetaString(DataFileConstants.CODEC))) {
+        return;
+      }
+      Codec fast = AvroSink.newFastSnappyCodec();
+      if (fast != null) {
+        try {
+          DATA_FILE_STREAM_CODEC_FIELD.set(fileReader, fast);
+        } catch (IllegalAccessException ignored) {
+          // Fall back to Avro's default SnappyCodec.
+        }
+      }
     }
   }
 }

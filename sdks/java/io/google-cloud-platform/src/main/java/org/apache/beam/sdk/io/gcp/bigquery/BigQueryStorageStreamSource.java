@@ -194,6 +194,7 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
 
     private final BigQueryStorageReader reader;
     private final SerializableFunction<SchemaAndRecord, T> parseFn;
+    private final boolean directAvroTableRow;
     private final StorageClient storageClient;
     private final TableSchema tableSchema;
 
@@ -239,6 +240,10 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
       this.source = source;
       this.reader = BigQueryStorageReaderFactory.getReader(source.readSession);
       this.parseFn = source.parseFn;
+      this.directAvroTableRow =
+          (this.reader instanceof BigQueryStorageAvroReader)
+              && (this.parseFn != null
+                  && this.parseFn.getClass() == BigQueryIO.TableRowParser.class);
       this.storageClient = source.bqServices.getStorageClient(options);
       this.tableSchema = fromJsonString(source.jsonTableSchema, TableSchema.class);
       // number of stream determined from server side for storage read api v2
@@ -345,9 +350,15 @@ class BigQueryStorageStreamSource<T> extends BoundedSource<T> {
                   * 1.0
                   / totalRowsInCurrentResponse;
 
-      SchemaAndRecord schemaAndRecord = new SchemaAndRecord(reader.readSingleRecord(), tableSchema);
+      if (directAvroTableRow) {
+        @SuppressWarnings("unchecked")
+        T row = (T) ((BigQueryStorageAvroReader) reader).readSingleTableRow();
+        current = row;
+      } else {
+        SchemaAndRecord schemaAndRecord = new SchemaAndRecord(reader.readSingleRecord(), tableSchema);
 
-      current = parseFn.apply(schemaAndRecord);
+        current = parseFn.apply(schemaAndRecord);
+      }
 
       return true;
     }

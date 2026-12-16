@@ -1136,6 +1136,45 @@ public class WriteFilesTest {
   }
 
   @Test
+  @Category(NeedsRunner.class)
+  public void testWriteSpilledCompressedChunksMultiChunk() throws IOException {
+    TestDestinations dynamicDestinations = new TestDestinations(getBaseOutputDirectory());
+    SimpleSink<Integer> sink =
+        new SimpleSink<>(getBaseOutputDirectory(), dynamicDestinations, Compression.UNCOMPRESSED);
+
+    WriteOptions options = TestPipeline.testingPipelineOptions().as(WriteOptions.class);
+    options.setTestFlag("test_value");
+    Pipeline p = TestPipeline.create(options);
+
+    // Emit 25,000 elements across 5 destinations in a single bundle with maxNumWritersPerBundle=1.
+    // Destinations 2, 3, 4 spill ~5,000 elements (~40 KiB+ each, and dest 2+3+4 trigger both
+    // deflate-compressed chunks and finishBundle flushes).
+    List<String> bundleElements = new ArrayList<>(25000);
+    List<List<String>> expectedByDest = new ArrayList<>(5);
+    for (int d = 0; d < 5; d++) {
+      expectedByDest.add(new ArrayList<>(5000));
+    }
+    for (int i = 0; i < 25000; i++) {
+      String s = Integer.toString(100000000 + i);
+      bundleElements.add(s);
+      expectedByDest.get((100000000 + i) % 5).add("record_" + s);
+    }
+
+    WriteFilesResult<Integer> res =
+        p.apply(Create.of("trigger"))
+            .apply(ParDo.of(new EmitElementsInSingleBundleFn(bundleElements)))
+            .apply(WriteFiles.to(sink).withMaxNumWritersPerBundle(1));
+    res.getPerDestinationOutputFilenames().apply(new VerifyFilesExist<>());
+    p.run();
+
+    for (int d = 0; d < 5; d++) {
+      ResourceId base =
+          getBaseOutputDirectory().resolve("file_" + d, StandardResolveOptions.RESOLVE_FILE);
+      checkFileContents(base.toString(), expectedByDest.get(d), Optional.absent(), true);
+    }
+  }
+
+  @Test
   public void testBuildWrite() {
     SimpleSink<Void> sink = makeSimpleSink();
     WriteFiles<String, ?, String> write = WriteFiles.to(sink).withNumShards(3);

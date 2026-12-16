@@ -32,8 +32,11 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.hash.Hashing;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectInputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -42,7 +45,11 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
 import org.apache.beam.sdk.annotations.Internal;
+import org.apache.beam.sdk.coders.ByteArrayCoder;
 import org.apache.beam.sdk.coders.CannotProvideCoderException;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.coders.Coder.NonDeterministicException;
@@ -588,7 +595,9 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
     this.writeOperation = getSink().createWriteOperation();
     if (getWindowedWrites()) {
       this.writeOperation.setWindowedWrites();
-    } else {
+    } else if (!input
+        .getWindowingStrategy()
+        .equals(org.apache.beam.sdk.values.WindowingStrategy.globalDefault())) {
       // Re-window the data into the global window and remove any existing triggers.
       input =
           input.apply(
@@ -853,7 +862,7 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
         PCollectionTuple writeTuple =
             input.apply(
                 "WritedUnshardedBundles",
-                ParDo.of(new WriteUnshardedTempFilesFn(null, destinationCoder, inputCoder))
+                ParDo.of(new WriteUnshardedTempFilesFn(null, null, destinationCoder, inputCoder))
                     .withSideInputs(getSideInputs())
                     .withOutputTags(
                         writtenRecordsTag, TupleTagList.of(ImmutableList.of(BAD_RECORD_TAG))));
@@ -861,12 +870,66 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
         return writeTuple.get(writtenRecordsTag).setCoder(fileResultCoder);
       }
 
+      boolean compressSpilledChunks =
+          input.isBounded() == IsBounded.BOUNDED
+              && input.getWindowingStrategy().getWindowFn() instanceof GlobalWindows
+              && input.getWindowingStrategy().getTrigger() instanceof DefaultTrigger;
+      if (compressSpilledChunks) {
+        TupleTag<KV<ShardedKey<Integer>, byte[]>> unwrittenChunksTag =
+            new TupleTag<>("unwrittenRecords");
+        PCollectionTuple writeTuple =
+            input.apply(
+                "WriteUnshardedBundles",
+                ParDo.of(
+                        new WriteUnshardedTempFilesFn(
+                            null, unwrittenChunksTag, destinationCoder, inputCoder))
+                    .withSideInputs(getSideInputs())
+                    .withOutputTags(
+                        writtenRecordsTag,
+                        TupleTagList.of(ImmutableList.of(unwrittenChunksTag, BAD_RECORD_TAG))));
+        addErrorCollection(writeTuple);
+
+        PCollection<FileResult<DestinationT>> writtenBundleFiles =
+            writeTuple.get(writtenRecordsTag).setCoder(fileResultCoder);
+        PCollectionTuple spilledWriteTuple =
+            writeTuple
+                .get(unwrittenChunksTag)
+                .setCoder(KvCoder.of(ShardedKeyCoder.of(VarIntCoder.of()), ByteArrayCoder.of()))
+                .apply("GroupUnwritten", GroupByKey.create())
+                .apply(
+                    "WriteUnwritten",
+                    ParDo.of(new WriteSpilledChunksIntoTempFilesFn(input.getCoder()))
+                        .withSideInputs(getSideInputs())
+                        .withOutputTags(writtenRecordsTag, TupleTagList.of(BAD_RECORD_TAG)));
+
+        addErrorCollection(spilledWriteTuple);
+
+        PCollection<FileResult<DestinationT>> writtenSpilledFiles =
+            spilledWriteTuple
+                .get(writtenRecordsTag)
+                .setCoder(fileResultCoder)
+                .apply(
+                    "DropShardNum",
+                    ParDo.of(
+                        new DoFn<FileResult<DestinationT>, FileResult<DestinationT>>() {
+                          @ProcessElement
+                          public void process(ProcessContext c) {
+                            c.output(c.element().withShard(UNKNOWN_SHARDNUM));
+                          }
+                        }))
+                .setCoder(fileResultCoder);
+        return PCollectionList.of(writtenBundleFiles)
+            .and(writtenSpilledFiles)
+            .apply(Flatten.pCollections())
+            .setCoder(fileResultCoder);
+      }
+
       PCollectionTuple writeTuple =
           input.apply(
               "WriteUnshardedBundles",
               ParDo.of(
                       new WriteUnshardedTempFilesFn(
-                          unwrittenRecordsTag, destinationCoder, inputCoder))
+                          unwrittenRecordsTag, null, destinationCoder, inputCoder))
                   .withSideInputs(getSideInputs())
                   .withOutputTags(
                       writtenRecordsTag,
@@ -917,6 +980,168 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
     }
   }
 
+  private static final int SPILL_CHUNK_TARGET_BYTES = 256 * 1024;
+  private static final int SPILL_BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
+  private static final int SPILL_MIN_COMPRESS_BYTES = 2048;
+  private static final byte SPILL_FLAG_RAW = 0;
+  private static final byte SPILL_FLAG_DEFLATE = 1;
+  private static final byte SPILL_FLAG_ZSTD = 2;
+  private static final int SPILL_ZSTD_LEVEL = 1;
+  private static final boolean ZSTD_SPILL_AVAILABLE = checkZstdSpillAvailable();
+
+  private static boolean checkZstdSpillAvailable() {
+    try {
+      Class.forName("com.github.luben.zstd.ZstdCompressCtx");
+      return ZstdSpillHelper.probe();
+    } catch (Throwable t) {
+      return false;
+    }
+  }
+
+  /**
+   * Isolated helper so {@code com.github.luben.zstd} (a {@code provided} dependency in {@code
+   * sdks/java/core}) is only loaded when {@link #ZSTD_SPILL_AVAILABLE} is true.
+   */
+  private static final class ZstdSpillHelper {
+    static boolean probe() {
+      return com.github.luben.zstd.Zstd.compressBound(64) > 0;
+    }
+
+    static long compressBound(int rawLen) {
+      return com.github.luben.zstd.Zstd.compressBound(rawLen);
+    }
+
+    static Object newCompressCtx() {
+      return new com.github.luben.zstd.ZstdCompressCtx().setLevel(SPILL_ZSTD_LEVEL);
+    }
+
+    static int compress(
+        Object ctx, byte[] dst, int dstOff, int dstSize, byte[] src, int srcOff, int srcSize) {
+      return ((com.github.luben.zstd.ZstdCompressCtx) ctx)
+          .compressByteArray(dst, dstOff, dstSize, src, srcOff, srcSize);
+    }
+
+    static void closeCompressCtx(Object ctx) {
+      ((com.github.luben.zstd.ZstdCompressCtx) ctx).close();
+    }
+
+    static Object newDecompressCtx() {
+      return new com.github.luben.zstd.ZstdDecompressCtx();
+    }
+
+    static int decompress(
+        Object ctx, byte[] dst, int dstOff, int dstSize, byte[] src, int srcOff, int srcSize) {
+      return ((com.github.luben.zstd.ZstdDecompressCtx) ctx)
+          .decompressByteArray(dst, dstOff, dstSize, src, srcOff, srcSize);
+    }
+
+    static void closeDecompressCtx(Object ctx) {
+      ((com.github.luben.zstd.ZstdDecompressCtx) ctx).close();
+    }
+  }
+
+  /** Unsynchronized OutputStream backed by a growable byte[] exposing direct buffer access. */
+  private static final class DirectByteArrayOutputStream extends OutputStream {
+    private byte[] buf;
+    private int count;
+
+    DirectByteArrayOutputStream(int initialCapacity) {
+      this.buf = new byte[initialCapacity];
+    }
+
+    private void ensureCapacity(int minCapacity) {
+      if (minCapacity > buf.length) {
+        int newCap = Math.max(minCapacity, buf.length << 1);
+        buf = Arrays.copyOf(buf, newCap);
+      }
+    }
+
+    @Override
+    public void write(int b) {
+      ensureCapacity(count + 1);
+      buf[count++] = (byte) b;
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) {
+      if (len == 0) {
+        return;
+      }
+      ensureCapacity(count + len);
+      System.arraycopy(b, off, buf, count, len);
+      count += len;
+    }
+
+    byte[] rawBuf() {
+      return buf;
+    }
+
+    int rawCount() {
+      return count;
+    }
+
+    void resetAndShrinkIfLarge() {
+      count = 0;
+      if (buf.length > SPILL_CHUNK_TARGET_BYTES * 2) {
+        buf = new byte[8192];
+      }
+    }
+  }
+
+  /** Unsynchronized InputStream over a byte[] slice for fast Coder decoding. */
+  private static final class DirectByteArrayInputStream extends InputStream {
+    private final byte[] buf;
+    private int pos;
+    private final int end;
+
+    DirectByteArrayInputStream(byte[] buf, int off, int len) {
+      this.buf = buf;
+      this.pos = off;
+      this.end = off + len;
+    }
+
+    @Override
+    public int read() {
+      return pos < end ? (buf[pos++] & 0xFF) : -1;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) {
+      if (pos >= end) {
+        return -1;
+      }
+      int avail = end - pos;
+      if (len > avail) {
+        len = avail;
+      }
+      if (len <= 0) {
+        return 0;
+      }
+      System.arraycopy(buf, pos, b, off, len);
+      pos += len;
+      return len;
+    }
+
+    @Override
+    public int available() {
+      return end - pos;
+    }
+  }
+
+  private static final class SpillChunkBuffer {
+    final DirectByteArrayOutputStream raw = new DirectByteArrayOutputStream(4096);
+    int count = 0;
+    @Nullable BoundedWindow window;
+    @Nullable Instant timestamp;
+
+    void reset() {
+      raw.resetAndShrinkIfLarge();
+      count = 0;
+      window = null;
+      timestamp = null;
+    }
+  }
+
   /**
    * Writes all the elements in a bundle using a {@link Writer} produced by the {@link
    * WriteOperation} associated with the {@link FileBasedSink}.
@@ -924,6 +1149,7 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
   private abstract class BaseWriteUnshardedTempFilesFn<InputT>
       extends DoFn<InputT, FileResult<DestinationT>> {
     private final @Nullable TupleTag<KV<ShardedKey<Integer>, UserT>> unwrittenRecordsTag;
+    private final @Nullable TupleTag<KV<ShardedKey<Integer>, byte[]>> unwrittenChunksTag;
     private final Coder<DestinationT> destinationCoder;
     protected final Coder<UserT> inputCoder;
 
@@ -939,14 +1165,28 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
             /* accessOrder= */ true); // true = LRU order
     private final List<FileResult<DestinationT>> evictedFileResults = Lists.newArrayList();
 
+    private transient @Nullable BoundedWindow lastWriterWindow;
+    private transient @Nullable PaneInfo lastWriterPane;
+    private transient @Nullable DestinationT lastWriterDest;
+    private transient @Nullable Writer<DestinationT, OutputT> lastWriter;
+
+    private transient @Nullable Map<DestinationT, Integer> destHashCache;
+    private transient @Nullable Map<Integer, SpillChunkBuffer> spillBuffers;
+    private transient int totalSpillBytes;
+    private transient @Nullable Deflater spillDeflater;
+    private transient @Nullable Object spillZstdCompressCtx;
+    private transient byte @Nullable [] spillCompressBuf;
+
     private int spilledShardNum = UNKNOWN_SHARDNUM;
 
     BaseWriteUnshardedTempFilesFn(
         @Nullable TupleTag<KV<ShardedKey<Integer>, UserT>> unwrittenRecordsTag,
+        @Nullable TupleTag<KV<ShardedKey<Integer>, byte[]>> unwrittenChunksTag,
         Coder<DestinationT> destinationCoder,
         Coder<UserT> inputCoder,
         @Nullable Counter bundlesWithFiles) {
       this.unwrittenRecordsTag = unwrittenRecordsTag;
+      this.unwrittenChunksTag = unwrittenChunksTag;
       this.destinationCoder = destinationCoder;
       this.inputCoder = inputCoder;
       this.bundlesWithFiles = bundlesWithFiles;
@@ -959,46 +1199,251 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
         writers.clear();
         evictedFileResults.clear();
       }
+      clearLastWriterCache();
+      if (spillBuffers != null) {
+        spillBuffers.clear();
+      }
+      totalSpillBytes = 0;
     }
 
+    @Teardown
+    public void teardown() {
+      if (spillDeflater != null) {
+        spillDeflater.end();
+        spillDeflater = null;
+      }
+      if (spillZstdCompressCtx != null) {
+        ZstdSpillHelper.closeCompressCtx(spillZstdCompressCtx);
+        spillZstdCompressCtx = null;
+      }
+      spillCompressBuf = null;
+      spillBuffers = null;
+      destHashCache = null;
+    }
+
+    private void clearLastWriterCache() {
+      lastWriterWindow = null;
+      lastWriterPane = null;
+      lastWriterDest = null;
+      lastWriter = null;
+    }
+
+    private int nextSpilledShardNum() {
+      if (spilledShardNum == UNKNOWN_SHARDNUM) {
+        // Cache the random value so we only call ThreadLocalRandom once per DoFn instance.
+        spilledShardNum = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
+      } else {
+        spilledShardNum = (spilledShardNum + 1) % SPILLED_RECORD_SHARDING_FACTOR;
+      }
+      return spilledShardNum;
+    }
+
+    private int cachedHashDestination(DestinationT destination) throws IOException {
+      Map<DestinationT, Integer> cache = destHashCache;
+      if (cache == null) {
+        cache = Maps.newHashMap();
+        destHashCache = cache;
+      }
+      Integer h = cache.get(destination);
+      if (h != null) {
+        return h;
+      }
+      int computed = hashDestination(destination, destinationCoder);
+      if (cache.size() < 1024) {
+        cache.put(destination, computed);
+      }
+      return computed;
+    }
+
+    private byte[] encodeSpillChunk(SpillChunkBuffer sb) {
+      byte[] rawBuf = sb.raw.rawBuf();
+      int rawLen = sb.raw.rawCount();
+      int count = sb.count;
+      if (rawLen >= SPILL_MIN_COMPRESS_BYTES) {
+        int maxCompressed = rawLen - (rawLen >> 3);
+        if (ZSTD_SPILL_AVAILABLE) {
+          long boundLong = ZstdSpillHelper.compressBound(rawLen);
+          if (boundLong > 0 && boundLong <= Integer.MAX_VALUE - 16) {
+            int bound = (int) boundLong;
+            byte[] compBuf = spillCompressBuf;
+            if (compBuf == null || compBuf.length < bound) {
+              compBuf = new byte[Math.max(bound, SPILL_CHUNK_TARGET_BYTES + 512)];
+              spillCompressBuf = compBuf;
+            }
+            Object ctx = spillZstdCompressCtx;
+            if (ctx == null) {
+              ctx = ZstdSpillHelper.newCompressCtx();
+              spillZstdCompressCtx = ctx;
+            }
+            int compLen = ZstdSpillHelper.compress(ctx, compBuf, 0, bound, rawBuf, 0, rawLen);
+            if (compLen > 0 && compLen < maxCompressed) {
+              byte[] out = new byte[9 + compLen];
+              out[0] = SPILL_FLAG_ZSTD;
+              out[1] = (byte) (count >>> 24);
+              out[2] = (byte) (count >>> 16);
+              out[3] = (byte) (count >>> 8);
+              out[4] = (byte) count;
+              out[5] = (byte) (rawLen >>> 24);
+              out[6] = (byte) (rawLen >>> 16);
+              out[7] = (byte) (rawLen >>> 8);
+              out[8] = (byte) rawLen;
+              System.arraycopy(compBuf, 0, out, 9, compLen);
+              return out;
+            }
+          }
+        } else {
+          Deflater deflater = spillDeflater;
+          if (deflater == null) {
+            deflater = new Deflater(Deflater.BEST_SPEED, true);
+            spillDeflater = deflater;
+          } else {
+            deflater.reset();
+          }
+          byte[] compBuf = spillCompressBuf;
+          if (compBuf == null || compBuf.length < maxCompressed) {
+            compBuf = new byte[Math.max(maxCompressed, 64 * 1024)];
+            spillCompressBuf = compBuf;
+          }
+          deflater.setInput(rawBuf, 0, rawLen);
+          deflater.finish();
+          int compLen = 0;
+          while (!deflater.finished() && compLen < maxCompressed) {
+            int n = deflater.deflate(compBuf, compLen, maxCompressed - compLen);
+            if (n == 0) {
+              break;
+            }
+            compLen += n;
+          }
+          if (deflater.finished() && compLen < maxCompressed) {
+            byte[] out = new byte[5 + compLen];
+            out[0] = SPILL_FLAG_DEFLATE;
+            out[1] = (byte) (count >>> 24);
+            out[2] = (byte) (count >>> 16);
+            out[3] = (byte) (count >>> 8);
+            out[4] = (byte) count;
+            System.arraycopy(compBuf, 0, out, 5, compLen);
+            return out;
+          }
+        }
+      }
+      byte[] out = new byte[5 + rawLen];
+      out[0] = SPILL_FLAG_RAW;
+      out[1] = (byte) (count >>> 24);
+      out[2] = (byte) (count >>> 16);
+      out[3] = (byte) (count >>> 8);
+      out[4] = (byte) count;
+      System.arraycopy(rawBuf, 0, out, 5, rawLen);
+      return out;
+    }
+
+    private void spillRecordCompressed(
+        DestinationT destination,
+        UserT element,
+        BoundedWindow window,
+        Instant elementTimestamp,
+        MultiOutputReceiver outputReceiver)
+        throws IOException {
+      int destHash = cachedHashDestination(destination);
+      Map<Integer, SpillChunkBuffer> buffers = spillBuffers;
+      if (buffers == null) {
+        buffers = Maps.newHashMap();
+        spillBuffers = buffers;
+      }
+      SpillChunkBuffer sb = buffers.get(destHash);
+      if (sb == null) {
+        sb = new SpillChunkBuffer();
+        buffers.put(destHash, sb);
+      }
+      if (sb.count == 0) {
+        sb.window = window;
+        sb.timestamp = elementTimestamp;
+      }
+      int before = sb.raw.rawCount();
+      inputCoder.encode(element, sb.raw, Coder.Context.NESTED);
+      int after = sb.raw.rawCount();
+      sb.count++;
+      totalSpillBytes += (after - before);
+
+      if (after >= SPILL_CHUNK_TARGET_BYTES) {
+        byte[] chunk = encodeSpillChunk(sb);
+        totalSpillBytes -= after;
+        sb.reset();
+        outputReceiver
+            .get(checkNotNull(unwrittenChunksTag))
+            .output(KV.of(ShardedKey.of(destHash, nextSpilledShardNum()), chunk));
+      } else if (totalSpillBytes >= SPILL_BUNDLE_MAX_BYTES) {
+        int largestKey = 0;
+        SpillChunkBuffer largestBuf = null;
+        int largestSize = 0;
+        for (Map.Entry<Integer, SpillChunkBuffer> entry : buffers.entrySet()) {
+          int sz = entry.getValue().raw.rawCount();
+          if (sz > largestSize) {
+            largestSize = sz;
+            largestKey = entry.getKey();
+            largestBuf = entry.getValue();
+          }
+        }
+        if (largestBuf != null && largestBuf.count > 0) {
+          byte[] chunk = encodeSpillChunk(largestBuf);
+          totalSpillBytes -= largestSize;
+          largestBuf.reset();
+          outputReceiver
+              .get(checkNotNull(unwrittenChunksTag))
+              .output(KV.of(ShardedKey.of(largestKey, nextSpilledShardNum()), chunk));
+        }
+      }
+    }
+
+    @SuppressWarnings("ReferenceEquality")
     protected void writeRecord(
         DestinationT destination,
         UserT element,
         BoundedWindow window,
         PaneInfo paneInfo,
+        Instant elementTimestamp,
         MultiOutputReceiver outputReceiver)
         throws Exception {
-      // If we are doing windowed writes, we need to ensure that we have separate files for data in
-      // different windows/panes. Similar for dynamic writes, make sure that different destinations
-      // go to different writers. In the case of unwindowed writes, the window and the pane will
-      // always be the same, and the map will only have a single element.
-      WriterKey<DestinationT> key = new WriterKey<>(window, paneInfo, destination);
-      Writer<DestinationT, OutputT> writer;
-      synchronized (writers) {
-        writer = writers.get(key);
-        if (writer == null) {
-          if (getMaxNumWritersPerBundle() < 0 || writers.size() <= getMaxNumWritersPerBundle()) {
-            writer = openAndRegisterWriter(key, window, paneInfo, destination);
-          } else if (getEvictWritersWhenFull()) {
-            evictOldestWriter();
-            writer = openAndRegisterWriter(key, window, paneInfo, destination);
-          } else {
-            if (spilledShardNum == UNKNOWN_SHARDNUM) {
-              // Cache the random value so we only call ThreadLocalRandom once per DoFn instance.
-              spilledShardNum = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
+      // Fast 1-entry cache: hitting the exact same (window, pane, destination) as the immediately
+      // preceding element avoids allocating WriterKey, hashing PaneInfo, and taking the writers
+      // monitor (and preserves LinkedHashMap LRU order since it was already the most recent entry).
+      Writer<DestinationT, OutputT> writer = lastWriter;
+      if (writer == null
+          || lastWriterWindow != window
+          || lastWriterPane != paneInfo
+          || !(lastWriterDest == destination || Objects.equal(lastWriterDest, destination))) {
+        // If we are doing windowed writes, we need to ensure that we have separate files for data
+        // in different windows/panes. Similar for dynamic writes, make sure that different
+        // destinations go to different writers. In the case of unwindowed writes, the window and
+        // the pane will always be the same, and the map will only have a single element.
+        WriterKey<DestinationT> key = new WriterKey<>(window, paneInfo, destination);
+        synchronized (writers) {
+          writer = writers.get(key);
+          if (writer == null) {
+            if (getMaxNumWritersPerBundle() < 0 || writers.size() <= getMaxNumWritersPerBundle()) {
+              writer = openAndRegisterWriter(key, window, paneInfo, destination);
+            } else if (getEvictWritersWhenFull()) {
+              evictOldestWriter();
+              writer = openAndRegisterWriter(key, window, paneInfo, destination);
             } else {
-              spilledShardNum = (spilledShardNum + 1) % SPILLED_RECORD_SHARDING_FACTOR;
+              if (unwrittenChunksTag != null) {
+                spillRecordCompressed(
+                    destination, element, window, elementTimestamp, outputReceiver);
+                return;
+              }
+              outputReceiver
+                  .get(unwrittenRecordsTag)
+                  .output(
+                      KV.of(
+                          ShardedKey.of(cachedHashDestination(destination), nextSpilledShardNum()),
+                          element));
+              return;
             }
-            outputReceiver
-                .get(unwrittenRecordsTag)
-                .output(
-                    KV.of(
-                        ShardedKey.of(
-                            hashDestination(destination, destinationCoder), spilledShardNum),
-                        element));
-            return;
           }
         }
+        lastWriterWindow = window;
+        lastWriterPane = paneInfo;
+        lastWriterDest = destination;
+        lastWriter = writer;
       }
       OutputT formattedRecord = formatRecordWithErrorHandling(element, outputReceiver, inputCoder);
       if (formattedRecord == null) {
@@ -1031,6 +1476,7 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
     }
 
     private void evictOldestWriter() throws Exception {
+      clearLastWriterCache();
       synchronized (writers) {
         Iterator<Map.Entry<WriterKey<DestinationT>, Writer<DestinationT, OutputT>>> iterator =
             writers.entrySet().iterator();
@@ -1093,15 +1539,35 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
         writers.clear();
         evictedFileResults.clear();
       }
+      clearLastWriterCache();
+      if (unwrittenChunksTag != null && spillBuffers != null) {
+        for (Map.Entry<Integer, SpillChunkBuffer> entry : spillBuffers.entrySet()) {
+          SpillChunkBuffer sb = entry.getValue();
+          if (sb.count > 0) {
+            byte[] chunk = encodeSpillChunk(sb);
+            BoundedWindow w = checkNotNull(sb.window);
+            Instant ts = checkNotNull(sb.timestamp);
+            c.output(
+                unwrittenChunksTag,
+                KV.of(ShardedKey.of(entry.getKey(), nextSpilledShardNum()), chunk),
+                ts,
+                w);
+            sb.reset();
+          }
+        }
+        spillBuffers.clear();
+        totalSpillBytes = 0;
+      }
     }
   }
 
   private class WriteUnshardedTempFilesFn extends BaseWriteUnshardedTempFilesFn<UserT> {
     WriteUnshardedTempFilesFn(
         @Nullable TupleTag<KV<ShardedKey<Integer>, UserT>> unwrittenRecordsTag,
+        @Nullable TupleTag<KV<ShardedKey<Integer>, byte[]>> unwrittenChunksTag,
         Coder<DestinationT> destinationCoder,
         Coder<UserT> inputCoder) {
-      super(unwrittenRecordsTag, destinationCoder, inputCoder, null);
+      super(unwrittenRecordsTag, unwrittenChunksTag, destinationCoder, inputCoder, null);
     }
 
     @ProcessElement
@@ -1114,7 +1580,8 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
       if (!maybeDestination.isValid) {
         return;
       }
-      writeRecord(maybeDestination.destination, c.element(), window, c.pane(), outputReceiver);
+      writeRecord(
+          maybeDestination.destination, c.element(), window, c.pane(), c.timestamp(), outputReceiver);
     }
   }
 
@@ -1122,7 +1589,7 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
       extends BaseWriteUnshardedTempFilesFn<KV<DestinationT, UserT>> {
     WriteKeyedUnshardedTempFilesFn(
         Coder<DestinationT> destinationCoder, Coder<UserT> inputCoder, Counter bundlesWithFiles) {
-      super(null, destinationCoder, inputCoder, bundlesWithFiles);
+      super(null, null, destinationCoder, inputCoder, bundlesWithFiles);
     }
 
     @ProcessElement
@@ -1130,7 +1597,13 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
         ProcessContext c, BoundedWindow window, MultiOutputReceiver outputReceiver)
         throws Exception {
       getDynamicDestinations().setSideInputAccessorFromProcessContext(c);
-      writeRecord(c.element().getKey(), c.element().getValue(), window, c.pane(), outputReceiver);
+      writeRecord(
+          c.element().getKey(),
+          c.element().getValue(),
+          window,
+          c.pane(),
+          c.timestamp(),
+          outputReceiver);
     }
   }
 
@@ -1816,6 +2289,221 @@ public abstract class WriteFiles<UserT, DestinationT, OutputT>
       try {
         MoreFutures.get(MoreFutures.allOf(closeFutures));
         // If all writers were closed without exception, output the results to the next stage.
+        for (KV<Instant, FileResult<DestinationT>> result : deferredOutput) {
+          c.output(result.getValue(), result.getKey(), result.getValue().getWindow());
+        }
+      } finally {
+        deferredOutput.clear();
+        closeFutures.clear();
+      }
+    }
+  }
+
+  /**
+   * Counterpart to {@link WriteShardsIntoTempFilesFn} that decodes adaptive compressed spilled
+   * chunks produced by {@link WriteUnshardedTempFilesFn}.
+   */
+  private class WriteSpilledChunksIntoTempFilesFn
+      extends DoFn<KV<ShardedKey<Integer>, Iterable<byte[]>>, FileResult<DestinationT>> {
+
+    private final Coder<UserT> inputCoder;
+
+    WriteSpilledChunksIntoTempFilesFn(Coder<UserT> inputCoder) {
+      this.inputCoder = inputCoder;
+    }
+
+    private transient List<CompletionStage<Void>> closeFutures = new ArrayList<>();
+    private transient List<KV<Instant, FileResult<DestinationT>>> deferredOutput =
+        new ArrayList<>();
+    private transient @Nullable Inflater spillInflater;
+    private transient @Nullable Object spillZstdDecompressCtx;
+    private transient byte @Nullable [] zstdOutBuf;
+    private transient @Nullable DirectByteArrayOutputStream inflateOut;
+    private transient byte @Nullable [] inflateScratch;
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+      in.defaultReadObject();
+      closeFutures = new ArrayList<>();
+      deferredOutput = new ArrayList<>();
+    }
+
+    @Teardown
+    public void teardown() {
+      if (spillInflater != null) {
+        spillInflater.end();
+        spillInflater = null;
+      }
+      if (spillZstdDecompressCtx != null) {
+        ZstdSpillHelper.closeDecompressCtx(spillZstdDecompressCtx);
+        spillZstdDecompressCtx = null;
+      }
+      zstdOutBuf = null;
+      inflateOut = null;
+      inflateScratch = null;
+    }
+
+    private DirectByteArrayInputStream decodeChunkStream(byte[] chunk) throws IOException {
+      byte flag = chunk[0];
+      if (flag == SPILL_FLAG_RAW) {
+        return new DirectByteArrayInputStream(chunk, 5, chunk.length - 5);
+      }
+      if (flag == SPILL_FLAG_ZSTD) {
+        if (!ZSTD_SPILL_AVAILABLE) {
+          throw new IOException("Received Zstd-compressed spill chunk without zstd-jni available");
+        }
+        if (chunk.length < 9) {
+          throw new IOException("Truncated Zstd-compressed spill chunk: length=" + chunk.length);
+        }
+        int rawLen =
+            ((chunk[5] & 0xFF) << 24)
+                | ((chunk[6] & 0xFF) << 16)
+                | ((chunk[7] & 0xFF) << 8)
+                | (chunk[8] & 0xFF);
+        if (rawLen < 0) {
+          throw new IOException("Invalid Zstd-compressed spill chunk rawLen=" + rawLen);
+        }
+        byte[] dst = zstdOutBuf;
+        if (dst == null || dst.length < rawLen || (dst.length > 4 * 1024 * 1024 && rawLen <= 128 * 1024)) {
+          dst = new byte[Math.max(rawLen, 64 * 1024)];
+          zstdOutBuf = dst;
+        }
+        Object ctx = spillZstdDecompressCtx;
+        if (ctx == null) {
+          ctx = ZstdSpillHelper.newDecompressCtx();
+          spillZstdDecompressCtx = ctx;
+        }
+        int n = ZstdSpillHelper.decompress(ctx, dst, 0, rawLen, chunk, 9, chunk.length - 9);
+        if (n != rawLen) {
+          throw new IOException(
+              "Zstd spill chunk decompressed length mismatch: expected=" + rawLen + " actual=" + n);
+        }
+        return new DirectByteArrayInputStream(dst, 0, rawLen);
+      }
+      if (flag != SPILL_FLAG_DEFLATE) {
+        throw new IOException("Unknown spilled chunk compression flag: " + flag);
+      }
+      Inflater inflater = spillInflater;
+      if (inflater == null) {
+        inflater = new Inflater(true);
+        spillInflater = inflater;
+      } else {
+        inflater.reset();
+      }
+      DirectByteArrayOutputStream out = inflateOut;
+      if (out == null) {
+        out = new DirectByteArrayOutputStream(64 * 1024);
+        inflateOut = out;
+      } else {
+        out.resetAndShrinkIfLarge();
+      }
+      byte[] scratch = inflateScratch;
+      if (scratch == null) {
+        scratch = new byte[8192];
+        inflateScratch = scratch;
+      }
+      inflater.setInput(chunk, 5, chunk.length - 5);
+      try {
+        while (!inflater.finished()) {
+          int n = inflater.inflate(scratch);
+          if (n > 0) {
+            out.write(scratch, 0, n);
+          } else if (inflater.needsInput() || inflater.needsDictionary()) {
+            break;
+          }
+        }
+      } catch (DataFormatException e) {
+        throw new IOException("Failed to inflate spilled WriteFiles chunk", e);
+      }
+      return new DirectByteArrayInputStream(out.rawBuf(), 0, out.rawCount());
+    }
+
+    @ProcessElement
+    @SuppressWarnings("ReferenceEquality")
+    public void processElement(
+        ProcessContext c, BoundedWindow window, MultiOutputReceiver outputReceiver)
+        throws Exception {
+      getDynamicDestinations().setSideInputAccessorFromProcessContext(c);
+      Map<DestinationT, Writer<DestinationT, OutputT>> writers = Maps.newHashMap();
+      DestinationT lastDest = null;
+      Writer<DestinationT, OutputT> lastWriter = null;
+      for (byte[] chunk : c.element().getValue()) {
+        int count =
+            ((chunk[1] & 0xFF) << 24)
+                | ((chunk[2] & 0xFF) << 16)
+                | ((chunk[3] & 0xFF) << 8)
+                | (chunk[4] & 0xFF);
+        DirectByteArrayInputStream bais = decodeChunkStream(chunk);
+        for (int i = 0; i < count; i++) {
+          UserT input = inputCoder.decode(bais, Coder.Context.NESTED);
+          MaybeDestination<DestinationT> maybeDestination =
+              getDestinationWithErrorHandling(input, outputReceiver, inputCoder);
+          if (!maybeDestination.isValid) {
+            continue;
+          }
+          DestinationT destination = maybeDestination.destination;
+          Writer<DestinationT, OutputT> writer = lastWriter;
+          if (writer == null
+              || !(lastDest == destination || Objects.equal(lastDest, destination))) {
+            writer = writers.get(destination);
+            if (writer == null) {
+              String uuid = UUID.randomUUID().toString();
+              LOG.info(
+                  "Opening writer {} for window {} pane {} destination {}",
+                  uuid,
+                  window,
+                  c.pane(),
+                  destination);
+              writer = writeOperation.createWriter();
+              writer.setDestination(destination);
+              writer.open(uuid);
+              writers.put(destination, writer);
+            }
+            lastDest = destination;
+            lastWriter = writer;
+          }
+          OutputT formattedRecord = formatRecordWithErrorHandling(input, outputReceiver, inputCoder);
+          if (formattedRecord == null) {
+            continue;
+          }
+          writeOrClose(writer, formattedRecord);
+        }
+      }
+
+      CompletionStage<Void> pastCloseFutures = MoreFutures.allOf(closeFutures);
+      closeFutures.clear();
+      for (Map.Entry<DestinationT, Writer<DestinationT, OutputT>> entry : writers.entrySet()) {
+        int shard = c.element().getKey().getShardNumber();
+        checkArgument(
+            shard != UNKNOWN_SHARDNUM,
+            "Shard should have been set, but is unset for element %s",
+            c.element());
+        Writer<DestinationT, OutputT> writer = entry.getValue();
+        deferredOutput.add(
+            KV.of(
+                c.timestamp(),
+                new FileResult<>(writer.getOutputFile(), shard, window, c.pane(), entry.getKey())));
+        closeWriterInBackground(writer);
+      }
+      MoreFutures.get(pastCloseFutures);
+    }
+
+    private void closeWriterInBackground(Writer<DestinationT, OutputT> writer) {
+      closeFutures.add(
+          MoreFutures.runAsync(
+              () -> {
+                try {
+                  writer.close();
+                } catch (Exception e) {
+                  writer.cleanup();
+                  throw e;
+                }
+              }));
+    }
+
+    @FinishBundle
+    public void finishBundle(FinishBundleContext c) throws Exception {
+      try {
+        MoreFutures.get(MoreFutures.allOf(closeFutures));
         for (KV<Instant, FileResult<DestinationT>> result : deferredOutput) {
           c.output(result.getValue(), result.getKey(), result.getValue().getWindow());
         }

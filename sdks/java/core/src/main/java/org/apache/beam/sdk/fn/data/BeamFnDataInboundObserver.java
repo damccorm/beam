@@ -18,6 +18,7 @@
 package org.apache.beam.sdk.fn.data;
 
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -31,6 +32,7 @@ import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.fn.CancellableQueue;
+import org.apache.beam.vendor.grpc.v1p69p0.com.google.protobuf.ByteString;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -225,7 +227,7 @@ public class BeamFnDataInboundObserver implements CloseableFnDataReceiver<BeamFn
                   "Received data after inbound data receiver is done for instruction %s and transform %s.",
                   data.getInstructionId(), data.getTransformId()));
         }
-        inputStream = data.getData().newInput();
+        inputStream = unsynchronizedInputStream(data.getData());
       }
       Coder<Object> coder = (Coder<Object>) endpoint.endpoint.getCoder();
       FnDataReceiver<Object> receiver = (FnDataReceiver<Object>) endpoint.endpoint.getReceiver();
@@ -261,7 +263,7 @@ public class BeamFnDataInboundObserver implements CloseableFnDataReceiver<BeamFn
                 "Received timer after inbound timer receiver is done for instruction %s, transform %s, and timer family %s.",
                 timers.getInstructionId(), timers.getTransformId(), timers.getTimerFamilyId()));
       }
-      InputStream inputStream = timers.getTimers().newInput();
+      InputStream inputStream = unsynchronizedInputStream(timers.getTimers());
       Coder<Object> coder = (Coder<Object>) endpoint.endpoint.getCoder();
       FnDataReceiver<Object> receiver = (FnDataReceiver<Object>) endpoint.endpoint.getReceiver();
       while (inputStream.available() > 0) {
@@ -313,5 +315,207 @@ public class BeamFnDataInboundObserver implements CloseableFnDataReceiver<BeamFn
       }
     }
     return unfinishedEndpoints;
+  }
+
+  private static final InputStream EMPTY_INPUT_STREAM =
+      new InputStream() {
+        @Override
+        public int read() {
+          return -1;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) {
+          if (b == null) {
+            throw new NullPointerException();
+          }
+          if (off < 0 || len < 0 || len > b.length - off) {
+            throw new IndexOutOfBoundsException();
+          }
+          return len == 0 ? 0 : -1;
+        }
+
+        @Override
+        public long skip(long n) {
+          return 0;
+        }
+
+        @Override
+        public int available() {
+          return 0;
+        }
+      };
+
+  /**
+   * Returns a zero-copy, unsynchronized {@link InputStream} backed by the read-only {@link
+   * ByteBuffer} slices of {@code byteString}. Unlike {@link ByteString#newInput()}, this avoids
+   * {@code ByteArrayInputStream}'s per-call monitor synchronization on every byte decoded.
+   */
+  private static InputStream unsynchronizedInputStream(ByteString byteString) {
+    if (byteString.isEmpty()) {
+      return EMPTY_INPUT_STREAM;
+    }
+    List<ByteBuffer> buffers = byteString.asReadOnlyByteBufferList();
+    if (buffers.size() == 1) {
+      return new SingleByteBufferInputStream(buffers.get(0));
+    }
+    return new MultiByteBufferInputStream(buffers);
+  }
+
+  private static final class SingleByteBufferInputStream extends InputStream {
+    private final ByteBuffer buf;
+    private int markPos;
+
+    SingleByteBufferInputStream(ByteBuffer buf) {
+      this.buf = buf;
+      this.markPos = buf.position();
+    }
+
+    @Override
+    public int read() {
+      return buf.hasRemaining() ? (buf.get() & 0xFF) : -1;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) {
+      if (b == null) {
+        throw new NullPointerException();
+      }
+      if (off < 0 || len < 0 || len > b.length - off) {
+        throw new IndexOutOfBoundsException();
+      }
+      if (len == 0) {
+        return 0;
+      }
+      int rem = buf.remaining();
+      if (rem == 0) {
+        return -1;
+      }
+      int toRead = Math.min(len, rem);
+      buf.get(b, off, toRead);
+      return toRead;
+    }
+
+    @Override
+    public long skip(long n) {
+      if (n <= 0) {
+        return 0;
+      }
+      int toSkip = (int) Math.min(n, buf.remaining());
+      buf.position(buf.position() + toSkip);
+      return toSkip;
+    }
+
+    @Override
+    public int available() {
+      return buf.remaining();
+    }
+
+    @Override
+    public boolean markSupported() {
+      return true;
+    }
+
+    @Override
+    public void mark(int readlimit) {
+      markPos = buf.position();
+    }
+
+    @Override
+    public void reset() {
+      buf.position(markPos);
+    }
+  }
+
+  private static final class MultiByteBufferInputStream extends InputStream {
+    private final @Nullable ByteBuffer[] chunks;
+    private int chunkIdx;
+    private @Nullable ByteBuffer current;
+    private int remainingBytes;
+
+    MultiByteBufferInputStream(List<ByteBuffer> buffers) {
+      this.chunks = new ByteBuffer[buffers.size()];
+      int total = 0;
+      for (int i = 0; i < buffers.size(); i++) {
+        ByteBuffer bb = buffers.get(i);
+        this.chunks[i] = bb;
+        total += bb.remaining();
+      }
+      this.remainingBytes = total;
+      this.chunkIdx = 0;
+      this.current = chunks.length > 0 ? chunks[0] : null;
+      advanceIfEmpty();
+    }
+
+    private void advanceIfEmpty() {
+      while (current != null && !current.hasRemaining()) {
+        chunks[chunkIdx] = null;
+        chunkIdx++;
+        current = chunkIdx < chunks.length ? chunks[chunkIdx] : null;
+      }
+    }
+
+    @Override
+    public int read() {
+      if (current == null) {
+        return -1;
+      }
+      int v = current.get() & 0xFF;
+      remainingBytes--;
+      if (!current.hasRemaining()) {
+        advanceIfEmpty();
+      }
+      return v;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) {
+      if (b == null) {
+        throw new NullPointerException();
+      }
+      if (off < 0 || len < 0 || len > b.length - off) {
+        throw new IndexOutOfBoundsException();
+      }
+      if (len == 0) {
+        return 0;
+      }
+      if (current == null) {
+        return -1;
+      }
+      int totalRead = 0;
+      while (totalRead < len && current != null) {
+        int toRead = Math.min(len - totalRead, current.remaining());
+        current.get(b, off + totalRead, toRead);
+        totalRead += toRead;
+        remainingBytes -= toRead;
+        if (!current.hasRemaining()) {
+          advanceIfEmpty();
+        }
+      }
+      return totalRead;
+    }
+
+    @Override
+    public long skip(long n) {
+      if (n <= 0 || current == null) {
+        return 0;
+      }
+      long skipped = 0;
+      while (skipped < n && current != null) {
+        int toSkip = (int) Math.min(n - skipped, current.remaining());
+        current.position(current.position() + toSkip);
+        skipped += toSkip;
+        remainingBytes -= toSkip;
+        if (!current.hasRemaining()) {
+          advanceIfEmpty();
+        }
+      }
+      return skipped;
+    }
+
+    @Override
+    public int available() {
+      return remainingBytes;
+    }
   }
 }

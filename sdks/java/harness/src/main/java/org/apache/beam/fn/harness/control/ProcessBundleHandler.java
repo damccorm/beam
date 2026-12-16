@@ -30,6 +30,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -41,10 +42,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Phaser;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
@@ -66,6 +68,7 @@ import org.apache.beam.fn.harness.data.PTransformFunctionRegistry;
 import org.apache.beam.fn.harness.debug.DataSampler;
 import org.apache.beam.fn.harness.state.BeamFnStateClient;
 import org.apache.beam.fn.harness.state.BeamFnStateGrpcClientCache;
+import org.apache.beam.fn.harness.state.StateFetchingIterators.BundleScopedStateClient;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.Elements;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.InstructionRequest;
@@ -525,6 +528,7 @@ public class ProcessBundleHandler {
       ExecutionStateTracker stateTracker = bundleProcessor.getStateTracker();
       ProcessBundleResponse.Builder response = ProcessBundleResponse.newBuilder();
       try (HandleStateCallsForBundle beamFnStateClient = bundleProcessor.getBeamFnStateClient()) {
+        beamFnStateClient.open();
         stateTracker.start(instructionId);
         try {
           // Already in reverse topological order so we don't need to do anything.
@@ -561,8 +565,9 @@ public class ProcessBundleHandler {
           }
 
           // Need to reverse this since we want to call finish in topological order.
-          for (ThrowingRunnable finishFunction :
-              Lists.reverse(finishFunctionRegistry.getFunctions())) {
+          List<ThrowingRunnable> finishFunctions = finishFunctionRegistry.getFunctions();
+          for (int i = finishFunctions.size() - 1; i >= 0; i--) {
+            ThrowingRunnable finishFunction = finishFunctions.get(i);
             LOG.debug("Finishing function {}", finishFunction);
             finishFunction.run();
           }
@@ -571,7 +576,11 @@ public class ProcessBundleHandler {
           embedOutboundElementsIfApplicable(response, bundleProcessor);
 
           // Add all checkpointed residuals to the response.
-          response.addAllResidualRoots(bundleProcessor.getSplitListener().getResidualRoots());
+          List<BeamFnApi.DelayedBundleApplication> residualRoots =
+              bundleProcessor.getSplitListener().getResidualRoots();
+          if (!residualRoots.isEmpty()) {
+            response.addAllResidualRoots(residualRoots);
+          }
 
           // Add all metrics to the response.
           bundleProcessor.getProgressRequestLock().lock();
@@ -595,6 +604,7 @@ public class ProcessBundleHandler {
           // We specifically deactivate state tracking while we are holding the progress request and
           // sampling locks.
           stateTracker.reset();
+          bundleProcessor.stateTrackerResetInBundle = true;
         }
       }
 
@@ -614,6 +624,11 @@ public class ProcessBundleHandler {
       }
       // Ensure that if more data arrives for the instruction it is discarded.
       beamFnDataClient.poisonInstructionId(instructionId);
+      throw e;
+    } catch (Error e) {
+      if (bundleProcessor != null) {
+        bundleProcessorCache.discard(bundleProcessor);
+      }
       throw e;
     }
   }
@@ -713,13 +728,12 @@ public class ProcessBundleHandler {
 
   private Map<String, ByteString> intermediateMonitoringData(BundleProcessor bundleProcessor)
       throws Exception {
-    Map<String, ByteString> monitoringData = new HashMap<>();
+    Map<String, ByteString> monitoringData = new HashMap<>(32);
     // Extract MonitoringInfos that come from the metrics container registry.
-    monitoringData.putAll(
-        bundleProcessor
-            .getStateTracker()
-            .getMetricsContainerRegistry()
-            .getMonitoringData(shortIds));
+    bundleProcessor
+        .getStateTracker()
+        .getMetricsContainerRegistry()
+        .populateMonitoringData(shortIds, monitoringData);
     // Add any additional monitoring infos that the "runners" report explicitly.
     bundleProcessor
         .getBundleProgressReporterAndRegistrar()
@@ -729,13 +743,12 @@ public class ProcessBundleHandler {
 
   private Map<String, ByteString> finalMonitoringData(BundleProcessor bundleProcessor)
       throws Exception {
-    HashMap<String, ByteString> monitoringData = new HashMap<>();
+    HashMap<String, ByteString> monitoringData = new HashMap<>(32);
     // Extract MonitoringInfos that come from the metrics container registry.
-    monitoringData.putAll(
-        bundleProcessor
-            .getStateTracker()
-            .getMetricsContainerRegistry()
-            .getMonitoringData(shortIds));
+    bundleProcessor
+        .getStateTracker()
+        .getMetricsContainerRegistry()
+        .populateMonitoringData(shortIds, monitoringData);
     // Add any additional monitoring infos that the "runners" report explicitly.
     bundleProcessor
         .getBundleProgressReporterAndRegistrar()
@@ -802,7 +815,23 @@ public class ProcessBundleHandler {
     MetricsEnvironmentStateForBundle metricsEnvironmentStateForBundle =
         new MetricsEnvironmentStateForBundle();
     ExecutionStateTracker stateTracker = executionStateSampler.create();
-    bundleProgressReporterAndRegistrar.register(stateTracker);
+    // Register a non-resetting view so BundleProgressReporter.InMemory.reset() does not invoke
+    // stateTracker.reset() a second time after processBundle() / BundleProcessor.reset().
+    bundleProgressReporterAndRegistrar.register(
+        new BundleProgressReporter() {
+          @Override
+          public void updateIntermediateMonitoringData(Map<String, ByteString> monitoringData) {
+            stateTracker.updateIntermediateMonitoringData(monitoringData);
+          }
+
+          @Override
+          public void updateFinalMonitoringData(Map<String, ByteString> monitoringData) {
+            stateTracker.updateFinalMonitoringData(monitoringData);
+          }
+
+          @Override
+          public void reset() {}
+        });
     PCollectionConsumerRegistry pCollectionConsumerRegistry =
         new PCollectionConsumerRegistry(
             stateTracker,
@@ -941,8 +970,37 @@ public class ProcessBundleHandler {
   /** A cache for {@link BundleProcessor}s. */
   public static class BundleProcessorCache {
 
+    private static final class ThreadSlot {
+      final WeakReference<Thread> owner = new WeakReference<>(Thread.currentThread());
+      final AtomicReference<@Nullable BundleProcessor> ref = new AtomicReference<>();
+      volatile @Nullable String descriptorId;
+      int localTouch;
+    }
+
     private final LoadingCache<String, ConcurrentLinkedQueue<BundleProcessor>>
         cachedBundleProcessors;
+    // Lock-free lookup mirror of cachedBundleProcessors to bypass Guava LocalCache's per-access
+    // recencyQueue CAS and System.nanoTime() on the hot streaming bundle path (refreshed every 256
+    // accesses per thread when expireAfterAccess is configured).
+    private final ConcurrentHashMap<String, ConcurrentLinkedQueue<BundleProcessor>> fastQueues =
+        new ConcurrentHashMap<>();
+    // Per-thread 1-slot cache bypassing shared ConcurrentLinkedQueue poll/offer CAS and Node
+    // allocation (and fastQueues lookups) when a worker thread processes consecutive bundles of the
+    // same descriptor.
+    private final Set<ThreadSlot> allSlots = ConcurrentHashMap.newKeySet();
+
+    @SuppressWarnings("ThreadLocalUsage")
+    private final ThreadLocal<ThreadSlot> threadSlot =
+        ThreadLocal.withInitial(
+            () -> {
+              sweepDeadSlots();
+              ThreadSlot s = new ThreadSlot();
+              allSlots.add(s);
+              return s;
+            });
+
+    private final boolean hasTimeout;
+    private volatile boolean isShutdown;
     private final Map<String, BundleProcessor> activeBundleProcessors;
 
     @Override
@@ -951,14 +1009,31 @@ public class ProcessBundleHandler {
     }
 
     BundleProcessorCache(Duration timeout) {
+      this.hasTimeout = timeout.compareTo(Duration.ZERO) > 0;
       CacheBuilder<String, ConcurrentLinkedQueue<ProcessBundleHandler.BundleProcessor>> builder =
           CacheBuilder.newBuilder()
               .removalListener(
-                  removalNotification ->
-                      removalNotification
-                          .getValue()
-                          .forEach(bundleProcessor -> bundleProcessor.shutdown()));
-      if (timeout.compareTo(Duration.ZERO) > 0) {
+                  removalNotification -> {
+                    String key = removalNotification.getKey();
+                    ConcurrentLinkedQueue<BundleProcessor> val = removalNotification.getValue();
+                    if (key != null && val != null) {
+                      fastQueues.remove(key, val);
+                    }
+                    if (key != null) {
+                      for (ThreadSlot slot : allSlots) {
+                        if (key.equals(slot.descriptorId)) {
+                          BundleProcessor bp = slot.ref.getAndSet(null);
+                          if (bp != null) {
+                            bp.shutdown();
+                          }
+                        }
+                      }
+                    }
+                    if (val != null) {
+                      val.forEach(bundleProcessor -> bundleProcessor.shutdown());
+                    }
+                  });
+      if (this.hasTimeout) {
         builder = builder.expireAfterAccess(timeout);
       }
       this.cachedBundleProcessors =
@@ -969,14 +1044,59 @@ public class ProcessBundleHandler {
                   return new ConcurrentLinkedQueue<>();
                 }
               });
-      // We specifically use a weak hash map so that references will automatically go out of scope
-      // and not need to be freed explicitly from the cache.
-      this.activeBundleProcessors = Collections.synchronizedMap(new WeakHashMap<>());
+      // Every entry is explicitly removed in release() or discard() (including on Error).
+      this.activeBundleProcessors = new ConcurrentHashMap<>();
+    }
+
+    private void sweepDeadSlots() {
+      allSlots.removeIf(
+          slot -> {
+            if (slot.owner.get() != null) {
+              return false;
+            }
+            BundleProcessor bp = slot.ref.getAndSet(null);
+            if (bp != null) {
+              String id = slot.descriptorId;
+              if (!isShutdown && id != null) {
+                cachedBundleProcessors.getUnchecked(id).add(bp);
+              } else {
+                bp.shutdown();
+              }
+            }
+            return true;
+          });
+    }
+
+    private ConcurrentLinkedQueue<BundleProcessor> getQueue(
+        String bundleDescriptorId, ThreadSlot slot) {
+      ConcurrentLinkedQueue<BundleProcessor> q = fastQueues.get(bundleDescriptorId);
+      if (q != null) {
+        if (hasTimeout && (++slot.localTouch & 0xFF) == 0) {
+          q = cachedBundleProcessors.getUnchecked(bundleDescriptorId);
+          fastQueues.put(bundleDescriptorId, q);
+        }
+        return q;
+      }
+      q = cachedBundleProcessors.getUnchecked(bundleDescriptorId);
+      fastQueues.putIfAbsent(bundleDescriptorId, q);
+      return q;
     }
 
     @VisibleForTesting
     Map<String, ConcurrentLinkedQueue<BundleProcessor>> getCachedBundleProcessors() {
-      return ImmutableMap.copyOf(cachedBundleProcessors.asMap());
+      Map<String, ConcurrentLinkedQueue<BundleProcessor>> copy = new HashMap<>();
+      for (Map.Entry<String, ConcurrentLinkedQueue<BundleProcessor>> e :
+          cachedBundleProcessors.asMap().entrySet()) {
+        copy.put(e.getKey(), new ConcurrentLinkedQueue<>(e.getValue()));
+      }
+      for (ThreadSlot slot : allSlots) {
+        BundleProcessor bp = slot.ref.get();
+        String id = slot.descriptorId;
+        if (bp != null && id != null) {
+          copy.computeIfAbsent(id, k -> new ConcurrentLinkedQueue<>()).add(bp);
+        }
+      }
+      return ImmutableMap.copyOf(copy);
     }
 
     public Map<String, BundleProcessor> getActiveBundleProcessors() {
@@ -994,12 +1114,19 @@ public class ProcessBundleHandler {
     BundleProcessor get(
         InstructionRequest processBundleRequest,
         Supplier<BundleProcessor> bundleProcessorSupplier) {
-      ConcurrentLinkedQueue<BundleProcessor> bundleProcessors =
-          cachedBundleProcessors.getUnchecked(
-              processBundleRequest.getProcessBundle().getProcessBundleDescriptorId());
-      BundleProcessor bundleProcessor = bundleProcessors.poll();
+      String descriptorId = processBundleRequest.getProcessBundle().getProcessBundleDescriptorId();
+      ThreadSlot slot = threadSlot.get();
+      BundleProcessor bundleProcessor = null;
+      if (descriptorId.equals(slot.descriptorId)) {
+        bundleProcessor = slot.ref.getAndSet(null);
+        slot.descriptorId = null;
+      }
       if (bundleProcessor == null) {
-        bundleProcessor = bundleProcessorSupplier.get();
+        ConcurrentLinkedQueue<BundleProcessor> bundleProcessors = getQueue(descriptorId, slot);
+        bundleProcessor = bundleProcessors.poll();
+        if (bundleProcessor == null) {
+          bundleProcessor = bundleProcessorSupplier.get();
+        }
       }
 
       bundleProcessor.setupForProcessBundleRequest(processBundleRequest);
@@ -1020,10 +1147,33 @@ public class ProcessBundleHandler {
      * inactive and reset before being added to the cache.
      */
     void release(String bundleDescriptorId, BundleProcessor bundleProcessor) {
-      activeBundleProcessors.remove(bundleProcessor.getInstructionId());
+      String instructionId = bundleProcessor.getInstructionId();
+      if (instructionId != null) {
+        activeBundleProcessors.remove(instructionId);
+      }
       try {
         bundleProcessor.reset();
-        cachedBundleProcessors.get(bundleDescriptorId).add(bundleProcessor);
+        ThreadSlot slot = threadSlot.get();
+        if (!isShutdown && slot.ref.get() == null) {
+          slot.descriptorId = bundleDescriptorId;
+          slot.ref.set(bundleProcessor);
+          if (isShutdown) {
+            BundleProcessor stolen = slot.ref.getAndSet(null);
+            if (stolen != null) {
+              stolen.shutdown();
+            }
+          } else if (hasTimeout && (++slot.localTouch & 0xFF) == 0) {
+            cachedBundleProcessors.getUnchecked(bundleDescriptorId);
+          }
+          return;
+        }
+        ConcurrentLinkedQueue<BundleProcessor> q = getQueue(bundleDescriptorId, slot);
+        q.add(bundleProcessor);
+        if ((hasTimeout || isShutdown)
+            && fastQueues.get(bundleDescriptorId) != q
+            && q.remove(bundleProcessor)) {
+          bundleProcessor.shutdown();
+        }
       } catch (Exception e) {
         LOG.warn(
             "Was unable to reset bundle processor safely. Bundle processor will be discarded and re-instantiated on next bundle for descriptor {}.",
@@ -1034,13 +1184,27 @@ public class ProcessBundleHandler {
 
     /** Discard an active {@link BundleProcessor} instead of being re-used. */
     void discard(BundleProcessor bundleProcessor) {
+      // Read instructionId before discard() clears it to null (ConcurrentHashMap rejects null).
+      String instructionId = bundleProcessor.getInstructionId();
       bundleProcessor.discard();
-      activeBundleProcessors.remove(bundleProcessor.getInstructionId());
+      if (instructionId != null) {
+        activeBundleProcessors.remove(instructionId);
+      }
     }
 
     /** Shutdown all the cached {@link BundleProcessor}s, running the tearDown() functions. */
     void shutdown() throws Exception {
+      isShutdown = true;
+      for (ThreadSlot slot : allSlots) {
+        BundleProcessor bp = slot.ref.getAndSet(null);
+        slot.descriptorId = null;
+        if (bp != null) {
+          bp.shutdown();
+        }
+      }
+      allSlots.clear();
       cachedBundleProcessors.invalidateAll();
+      fastQueues.clear();
     }
   }
 
@@ -1149,6 +1313,7 @@ public class ProcessBundleHandler {
     }
 
     private BeamFnDataInboundObserver inboundObserver2;
+    boolean stateTrackerResetInBundle;
 
     BeamFnDataInboundObserver getInboundObserver() {
       return inboundObserver2;
@@ -1166,6 +1331,7 @@ public class ProcessBundleHandler {
     synchronized void setupForProcessBundleRequest(InstructionRequest request) {
       this.instructionId = request.getInstructionId();
       this.cacheTokens = request.getProcessBundle().getCacheTokensList();
+      this.stateTrackerResetInBundle = false;
       getMetricsEnvironmentStateForBundle().start(getStateTracker().getMetricsContainer());
     }
 
@@ -1180,10 +1346,14 @@ public class ProcessBundleHandler {
       }
       getSplitListener().clear();
       getMetricsEnvironmentStateForBundle().reset();
-      getStateTracker().reset();
+      if (!stateTrackerResetInBundle) {
+        getStateTracker().reset();
+      }
+      stateTrackerResetInBundle = false;
       getBundleFinalizationCallbackRegistrations().clear();
-      for (ThrowingRunnable resetFunction : getResetFunctions()) {
-        resetFunction.run();
+      List<ThrowingRunnable> resetFunctions = getResetFunctions();
+      for (int i = 0, n = resetFunctions.size(); i < n; i++) {
+        resetFunctions.get(i).run();
       }
       getInboundObserver().reset();
       getBundleProgressReporterAndRegistrar().reset();
@@ -1238,27 +1408,67 @@ public class ProcessBundleHandler {
    * A {@link BeamFnStateClient} which counts the number of outstanding {@link StateRequest}s and
    * blocks till they are all finished.
    */
-  private static class BlockTillStateCallsFinish extends HandleStateCallsForBundle {
+  private static class BlockTillStateCallsFinish extends HandleStateCallsForBundle
+      implements BundleScopedStateClient {
     private final BeamFnStateClient beamFnStateClient;
-    private final Phaser phaser;
+    // Lazily allocated on the first StateRequest so stateless bundles avoid Phaser CAS/allocation.
+    private volatile @Nullable Phaser phaser;
     private int currentPhase;
+    // Monotonic bundle epoch + active flag so async background prefetches from a closed bundle
+    // cannot leak into bundle teardown or a later bundle reusing this BundleProcessor.
+    private volatile boolean active = true;
+    private volatile long epoch = 1L;
 
     private BlockTillStateCallsFinish(BeamFnStateClient beamFnStateClient) {
       this.beamFnStateClient = beamFnStateClient;
-      this.phaser = new Phaser(1 /* initial party is the process bundle handler */);
-      this.currentPhase = phaser.getPhase();
+    }
+
+    private Phaser getOrCreatePhaserLocked() {
+      Phaser p = this.phaser;
+      if (p == null) {
+        p = new Phaser(1 /* initial party is the process bundle handler */);
+        this.currentPhase = p.getPhase();
+        this.phaser = p;
+      }
+      return p;
+    }
+
+    @Override
+    void open() {
+      // Fast path for stateless bundles: close() leaves active == true when phaser == null.
+      if (!active) {
+        synchronized (this) {
+          active = true;
+          epoch++;
+        }
+      }
+    }
+
+    @Override
+    public long currentBundleEpoch() {
+      return epoch;
     }
 
     @Override
     public void close() throws Exception {
-      int unarrivedParties = phaser.getUnarrivedParties();
-      if (unarrivedParties > 0) {
-        LOG.debug(
-            "Waiting for {} parties to arrive before closing, current phase {}.",
-            unarrivedParties,
-            currentPhase);
+      Phaser p = this.phaser;
+      if (p == null) {
+        return;
       }
-      currentPhase = phaser.arriveAndAwaitAdvance();
+      synchronized (this) {
+        active = false;
+        epoch++;
+      }
+      if (LOG.isDebugEnabled()) {
+        int unarrivedParties = p.getUnarrivedParties();
+        if (unarrivedParties > 1) {
+          LOG.debug(
+              "Waiting for {} parties to arrive before closing, current phase {}.",
+              unarrivedParties,
+              currentPhase);
+        }
+      }
+      currentPhase = p.arriveAndAwaitAdvance();
     }
 
     @Override
@@ -1267,9 +1477,39 @@ public class ProcessBundleHandler {
     public CompletableFuture<StateResponse> handle(StateRequest.Builder requestBuilder) {
       // Register each request with the phaser and arrive and deregister each time a request
       // completes.
-      CompletableFuture<StateResponse> response = beamFnStateClient.handle(requestBuilder);
-      phaser.register();
-      response.whenComplete((stateResponse, throwable) -> phaser.arriveAndDeregister());
+      Phaser p;
+      synchronized (this) {
+        p = getOrCreatePhaserLocked();
+        p.register();
+      }
+      return dispatchRegistered(p, requestBuilder);
+    }
+
+    @Override
+    public @Nullable CompletableFuture<StateResponse> tryHandleForEpoch(
+        long expectedEpoch, StateRequest.Builder requestBuilder) {
+      Phaser p;
+      synchronized (this) {
+        if (!active || this.epoch != expectedEpoch) {
+          return null;
+        }
+        p = getOrCreatePhaserLocked();
+        p.register();
+      }
+      return dispatchRegistered(p, requestBuilder);
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored")
+    private CompletableFuture<StateResponse> dispatchRegistered(
+        Phaser p, StateRequest.Builder requestBuilder) {
+      CompletableFuture<StateResponse> response;
+      try {
+        response = beamFnStateClient.handle(requestBuilder);
+      } catch (Throwable t) {
+        p.arriveAndDeregister();
+        throw t;
+      }
+      response.whenComplete((stateResponse, throwable) -> p.arriveAndDeregister());
       return response;
     }
   }
@@ -1300,7 +1540,9 @@ public class ProcessBundleHandler {
     }
   }
 
-  abstract static class HandleStateCallsForBundle implements AutoCloseable, BeamFnStateClient {}
+  abstract static class HandleStateCallsForBundle implements AutoCloseable, BeamFnStateClient {
+    void open() {}
+  }
 
   private static class UnknownPTransformRunnerFactory implements PTransformRunnerFactory {
     private final Set<String> knownUrns;

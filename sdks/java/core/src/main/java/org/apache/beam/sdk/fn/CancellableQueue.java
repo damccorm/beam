@@ -44,6 +44,9 @@ public class CancellableQueue<T extends @NonNull Object> {
   int takeIndex;
   int count;
   @Nullable Exception cancellationException;
+  // Fast-path flag so reset() skips acquiring the lock when the queue is already empty and
+  // uncancelled (the common case for embedded-element and cleanly-drained bundles).
+  private volatile boolean dirty;
 
   /** Creates a {@link ThreadSafe} blocking queue with a maximum capacity. */
   public CancellableQueue(int capacity) {
@@ -73,6 +76,7 @@ public class CancellableQueue<T extends @NonNull Object> {
       elements[addIndex] = t;
       addIndex = (addIndex + 1) % elements.length;
       count += 1;
+      dirty = true;
       notEmpty.signal();
     } finally {
       lock.unlock();
@@ -102,6 +106,9 @@ public class CancellableQueue<T extends @NonNull Object> {
       elements[takeIndex] = null;
       takeIndex = (takeIndex + 1) % elements.length;
       count -= 1;
+      if (count == 0) {
+        dirty = false;
+      }
       notFull.signal();
     } finally {
       lock.unlock();
@@ -122,6 +129,7 @@ public class CancellableQueue<T extends @NonNull Object> {
       if (cancellationException == null) {
         cancellationException = exception;
         clearElementsLocked();
+        dirty = true;
       }
       notEmpty.signalAll();
       notFull.signalAll();
@@ -141,10 +149,14 @@ public class CancellableQueue<T extends @NonNull Object> {
 
   /** Enables the queue to be re-used after it has been cancelled. */
   public void reset() {
+    if (!dirty) {
+      return;
+    }
     lock.lock();
     try {
       cancellationException = null;
       clearElementsLocked();
+      dirty = false;
     } finally {
       lock.unlock();
     }

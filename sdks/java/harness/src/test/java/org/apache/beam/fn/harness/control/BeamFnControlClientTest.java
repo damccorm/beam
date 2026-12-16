@@ -267,4 +267,94 @@ public class BeamFnControlClientTest {
       server.shutdownNow();
     }
   }
+
+  @Test
+  public void testProcessBundleBurstAndOverflowNoDeadlock() throws Exception {
+    BlockingQueue<BeamFnApi.InstructionResponse> values = new LinkedBlockingQueue<>();
+    BlockingQueue<StreamObserver<BeamFnApi.InstructionRequest>> outboundServerObservers =
+        new LinkedBlockingQueue<>();
+    CallStreamObserver<BeamFnApi.InstructionResponse> inboundServerObserver =
+        TestStreams.withOnNext(values::add).build();
+
+    Endpoints.ApiServiceDescriptor apiServiceDescriptor =
+        Endpoints.ApiServiceDescriptor.newBuilder()
+            .setUrl(this.getClass().getName() + "-" + UUID.randomUUID())
+            .build();
+    Server server =
+        InProcessServerBuilder.forName(apiServiceDescriptor.getUrl())
+            .addService(
+                new BeamFnControlGrpc.BeamFnControlImplBase() {
+                  @Override
+                  public StreamObserver<BeamFnApi.InstructionResponse> control(
+                      StreamObserver<BeamFnApi.InstructionRequest> outboundObserver) {
+                    Uninterruptibles.putUninterruptibly(outboundServerObservers, outboundObserver);
+                    return inboundServerObserver;
+                  }
+                })
+            .build();
+    server.start();
+    ExecutorService executor = Executors.newCachedThreadPool();
+    try {
+      int blockers = Math.max(2, Runtime.getRuntime().availableProcessors()) + 2;
+      java.util.concurrent.CountDownLatch allEntered =
+          new java.util.concurrent.CountDownLatch(blockers);
+      EnumMap<
+              BeamFnApi.InstructionRequest.RequestCase,
+              ThrowingFunction<BeamFnApi.InstructionRequest, BeamFnApi.InstructionResponse.Builder>>
+          handlers = new EnumMap<>(BeamFnApi.InstructionRequest.RequestCase.class);
+      handlers.put(
+          BeamFnApi.InstructionRequest.RequestCase.PROCESS_BUNDLE,
+          value -> {
+            if (value.getInstructionId().startsWith("block-")) {
+              allEntered.countDown();
+              if (!allEntered.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Overflow drainer did not spawn in time");
+              }
+            }
+            return BeamFnApi.InstructionResponse.newBuilder()
+                .setProcessBundle(BeamFnApi.ProcessBundleResponse.getDefaultInstance());
+          });
+
+      BeamFnControlClient client =
+          new BeamFnControlClient(
+              apiServiceDescriptor,
+              ManagedChannelFactory.createInProcess(),
+              OutboundObserverFactory.clientDirect(),
+              executor,
+              handlers);
+      StreamObserver<BeamFnApi.InstructionRequest> outbound = outboundServerObservers.take();
+
+      // 1. Burst of 100 fast bundles all complete.
+      for (int i = 0; i < 100; i++) {
+        outbound.onNext(
+            InstructionRequest.newBuilder()
+                .setInstructionId("fast-" + i)
+                .setProcessBundle(BeamFnApi.ProcessBundleRequest.getDefaultInstance())
+                .build());
+      }
+      for (int i = 0; i < 100; i++) {
+        assertThat(values.poll(5, java.util.concurrent.TimeUnit.SECONDS), not(nullValue()));
+      }
+
+      // 2. More blocking bundles than TARGET_BUNDLE_DRAINERS all enter concurrently via overflow.
+      for (int i = 0; i < blockers; i++) {
+        outbound.onNext(
+            InstructionRequest.newBuilder()
+                .setInstructionId("block-" + i)
+                .setProcessBundle(BeamFnApi.ProcessBundleRequest.getDefaultInstance())
+                .build());
+      }
+      for (int i = 0; i < blockers; i++) {
+        BeamFnApi.InstructionResponse resp = values.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+        assertThat(resp, not(nullValue()));
+        assertEquals("", resp.getError());
+      }
+
+      outbound.onCompleted();
+      client.terminationFuture().get();
+    } finally {
+      executor.shutdownNow();
+      server.shutdownNow();
+    }
+  }
 }

@@ -271,7 +271,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -303,7 +305,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
               valueInGlobalWindow("combine:Y1")));
       mainOutputValues.clear();
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -439,7 +443,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -470,7 +476,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
           contains(valueInGlobalWindow("X:additional"), valueInGlobalWindow("Y:additional")));
       mainOutputValues.clear();
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -546,7 +554,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -590,7 +600,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
                   new IntervalWindow(new Instant(1010L), Duration.standardMinutes(1)))));
       mainOutputValues.clear();
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -685,7 +697,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -707,7 +721,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
           contains("iterableValue1B", "iterableValue2B", "iterableValue3B"));
       mainOutputValues.clear();
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -794,7 +810,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -809,7 +827,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
       mainInput.accept(valueInWindows("Y", windowB));
       mainOutputValues.clear();
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -945,7 +965,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -1042,7 +1064,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
       mainOutputValues.clear();
 
       // Timers will get delivered to the client when finishBundle is called.
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
 
       assertThat(
           aggregator.getOutputTimers().get(eventTimer),
@@ -1222,7 +1246,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
           (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) additionalOutputValues::add);
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
 
       context
           .getIncomingTimerEndpoint("ts-event")
@@ -1237,7 +1263,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
               isValueInGlobalWindow("outputWindowedValue:A", new Instant(1400L)),
               isValueInGlobalWindow("receiver:A", new Instant(1400L))));
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
     }
 
@@ -1324,7 +1352,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
           (FnDataReceiver) (FnDataReceiver<WindowedValue<Row>>) additionalOutputValues::add);
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
 
       context
           .getIncomingTimerEndpoint("ts-event")
@@ -1337,7 +1367,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
           additionalOutputValues,
           contains(isValueInGlobalWindow(row("taggedRow:A"), new Instant(1400L))));
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
     }
 
@@ -1417,7 +1449,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
           (FnDataReceiver) (FnDataReceiver<WindowedValue<String>>) additionalOutputValues::add);
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
 
       context
           .getIncomingTimerEndpoint(onWindowExpirationFamilyId)
@@ -1428,7 +1462,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
       assertThat(
           additionalOutputValues, contains(isValueInGlobalWindow("output:A", new Instant(1400L))));
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
     }
 
@@ -1774,7 +1810,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -1966,7 +2004,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
         executorService.shutdown();
       }
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -2068,7 +2108,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -2180,7 +2222,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
         executorService.shutdown();
       }
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();
@@ -2282,7 +2326,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -2479,7 +2525,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
 
       new FnApiDoFnRunner.Factory<>().addRunnerForPTransform(context);
 
-      Iterables.getOnlyElement(context.getStartBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getStartBundleFunctions()) {
+        fn.run();
+      }
       mainOutputValues.clear();
 
       assertThat(
@@ -2827,7 +2875,9 @@ public class FnApiDoFnRunnerTest implements Serializable {
         executorService.shutdown();
       }
 
-      Iterables.getOnlyElement(context.getFinishBundleFunctions()).run();
+      for (org.apache.beam.sdk.function.ThrowingRunnable fn : context.getFinishBundleFunctions()) {
+        fn.run();
+      }
       assertThat(mainOutputValues, empty());
 
       Iterables.getOnlyElement(context.getTearDownFunctions()).run();

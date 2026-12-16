@@ -769,4 +769,174 @@ public class StateFetchingIteratorsTest {
       assertEquals(Ints.asList(expected), results);
     }
   }
+
+  /** Tests for {@link StateFetchingIterators.PipelinedStateFetchingIterator}. */
+  @RunWith(JUnit4.class)
+  public static class PipelinedStateFetchingIteratorTest {
+
+    @Test
+    public void testEmpty() {
+      AtomicInteger callCount = new AtomicInteger();
+      BeamFnStateClient client = fakeStateClient(callCount);
+      StateFetchingIterators.PipelinedStateFetchingIterator it =
+          new StateFetchingIterators.PipelinedStateFetchingIterator(
+              client, StateRequest.getDefaultInstance());
+      assertTrue(it.hasNext());
+      assertEquals(ByteString.EMPTY, it.next());
+      assertFalse(it.hasNext());
+      assertEquals(1, callCount.get());
+    }
+
+    @Test
+    public void testChainsUpToChunkLimit() throws Exception {
+      AtomicInteger callCount = new AtomicInteger();
+      ByteString[] chunks = new ByteString[10];
+      for (int i = 0; i < chunks.length; i++) {
+        chunks[i] = ByteString.copyFromUtf8("chunk-" + i);
+      }
+      java.util.concurrent.CountDownLatch reachedFour = new java.util.concurrent.CountDownLatch(1);
+      BeamFnStateClient base = fakeStateClient(callCount, chunks);
+      BeamFnStateClient client =
+          req -> {
+            CompletableFuture<StateResponse> f = base.handle(req);
+            if (callCount.get() == 4) {
+              reachedFour.countDown();
+            }
+            return f;
+          };
+      StateFetchingIterators.PipelinedStateFetchingIterator it =
+          new StateFetchingIterators.PipelinedStateFetchingIterator(
+              client, StateRequest.getDefaultInstance(), /*maxPrefetchChunks=*/ 3, 1024 * 1024);
+      // Speculative prefetch fetches only 1 chunk before first next().
+      it.prefetch();
+      assertEquals(1, callCount.get());
+      // Consuming chunk 0 starts pipelining: 1 consumed + 3 buffered = 4 total calls.
+      assertEquals(chunks[0], it.next());
+      assertTrue(reachedFour.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(4, callCount.get());
+      for (int i = 1; i < chunks.length; i++) {
+        assertTrue(it.hasNext());
+        assertEquals(chunks[i], it.next());
+      }
+      assertFalse(it.hasNext());
+      assertEquals(chunks.length, callCount.get());
+    }
+
+    @Test
+    public void testRespectsByteCap() throws Exception {
+      AtomicInteger callCount = new AtomicInteger();
+      ByteString big = ByteString.copyFrom(new byte[100]);
+      ByteString[] chunks = new ByteString[] {big, big, big, big, big};
+      java.util.concurrent.CountDownLatch reachedThree = new java.util.concurrent.CountDownLatch(1);
+      BeamFnStateClient base = fakeStateClient(callCount, chunks);
+      BeamFnStateClient client =
+          req -> {
+            CompletableFuture<StateResponse> f = base.handle(req);
+            if (callCount.get() == 3) {
+              reachedThree.countDown();
+            }
+            return f;
+          };
+      // maxPrefetchBytes = 150 -> after chunk 0 consumed, buffers chunk 1 (100B) and chunk 2 (200B
+      // >= 150B), then stops at 3 total calls until consumer drains.
+      StateFetchingIterators.PipelinedStateFetchingIterator it =
+          new StateFetchingIterators.PipelinedStateFetchingIterator(
+              client, StateRequest.getDefaultInstance(), /*maxPrefetchChunks=*/ 8, 150);
+      assertEquals(big, it.next());
+      assertTrue(reachedThree.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(3, callCount.get());
+      for (int i = 1; i < chunks.length; i++) {
+        assertEquals(big, it.next());
+      }
+      assertFalse(it.hasNext());
+    }
+
+    @Test
+    public void testErrorPropagation() {
+      CompletableFuture<StateResponse> failed = new CompletableFuture<>();
+      failed.completeExceptionally(new RuntimeException("boom"));
+      BeamFnStateClient client =
+          req -> {
+            if (ByteString.EMPTY.equals(req.getGet().getContinuationToken())) {
+              return CompletableFuture.completedFuture(
+                  StateResponse.newBuilder()
+                      .setGet(
+                          StateGetResponse.newBuilder()
+                              .setData(ByteString.copyFromUtf8("ok"))
+                              .setContinuationToken(ByteString.copyFromUtf8("1")))
+                      .build());
+            }
+            return failed;
+          };
+      StateFetchingIterators.PipelinedStateFetchingIterator it =
+          new StateFetchingIterators.PipelinedStateFetchingIterator(
+              client, StateRequest.getDefaultInstance());
+      assertEquals(ByteString.copyFromUtf8("ok"), it.next());
+      try {
+        it.next();
+        org.junit.Assert.fail("Expected RuntimeException");
+      } catch (RuntimeException e) {
+        assertEquals("boom", e.getMessage());
+      }
+    }
+
+    @Test
+    public void testStopsBackgroundPrefetchWhenBundleEpochChanges() throws Exception {
+      AtomicInteger callCount = new AtomicInteger();
+      java.util.concurrent.atomic.AtomicLong epoch = new java.util.concurrent.atomic.AtomicLong(1);
+      java.util.concurrent.CountDownLatch rejected = new java.util.concurrent.CountDownLatch(1);
+      CompletableFuture<StateResponse> chunk1 = new CompletableFuture<>();
+      class ScopedClient
+          implements BeamFnStateClient, StateFetchingIterators.BundleScopedStateClient {
+        @Override
+        public long currentBundleEpoch() {
+          return epoch.get();
+        }
+
+        @Override
+        public CompletableFuture<StateResponse> handle(StateRequest.Builder requestBuilder) {
+          int n = callCount.incrementAndGet();
+          if (n == 1) {
+            return CompletableFuture.completedFuture(
+                StateResponse.newBuilder()
+                    .setGet(
+                        StateGetResponse.newBuilder()
+                            .setData(ByteString.copyFromUtf8("c0"))
+                            .setContinuationToken(ByteString.copyFromUtf8("1")))
+                    .build());
+          }
+          if (n == 2) {
+            return chunk1;
+          }
+          throw new AssertionError("Unexpected request #" + n);
+        }
+
+        @Override
+        public CompletableFuture<StateResponse> tryHandleForEpoch(
+            long expectedEpoch, StateRequest.Builder requestBuilder) {
+          if (epoch.get() != expectedEpoch) {
+            rejected.countDown();
+            return null;
+          }
+          return handle(requestBuilder);
+        }
+      }
+      StateFetchingIterators.PipelinedStateFetchingIterator it =
+          new StateFetchingIterators.PipelinedStateFetchingIterator(
+              new ScopedClient(), StateRequest.getDefaultInstance());
+      assertEquals(ByteString.copyFromUtf8("c0"), it.next());
+      assertEquals(2, callCount.get());
+      // Simulate bundle closing before chunk 1 completes.
+      epoch.incrementAndGet();
+      chunk1.complete(
+          StateResponse.newBuilder()
+              .setGet(
+                  StateGetResponse.newBuilder()
+                      .setData(ByteString.copyFromUtf8("c1"))
+                      .setContinuationToken(ByteString.copyFromUtf8("2")))
+              .build());
+      assertTrue(rejected.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      assertEquals(2, callCount.get());
+    }
+  }
 }

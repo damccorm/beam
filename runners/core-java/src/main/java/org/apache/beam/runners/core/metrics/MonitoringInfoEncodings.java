@@ -40,19 +40,34 @@ public class MonitoringInfoEncodings {
   private static final Coder<Double> DOUBLE_CODER = DoubleCoder.of();
   private static final IterableCoder<String> STRING_SET_CODER =
       IterableCoder.of(StringUtf8Coder.of());
+  private static final int SMALL_INT64_CACHE_SIZE = 256;
+  private static final ByteString[] SMALL_INT64_ENCODINGS = new ByteString[SMALL_INT64_CACHE_SIZE];
+
+  static {
+    byte[] tmp = new byte[2];
+    for (int i = 0; i < SMALL_INT64_CACHE_SIZE; i++) {
+      int len = writeVarLong(i, tmp, 0);
+      SMALL_INT64_ENCODINGS[i] = ByteString.copyFrom(tmp, 0, len);
+    }
+  }
+
+  private static int writeVarLong(long v, byte[] buf, int pos) {
+    while ((v & ~0x7FL) != 0L) {
+      buf[pos++] = (byte) ((v & 0x7FL) | 0x80L);
+      v >>>= 7;
+    }
+    buf[pos++] = (byte) v;
+    return pos;
+  }
 
   /** Encodes to {@link MonitoringInfoConstants.TypeUrns#DISTRIBUTION_INT64_TYPE}. */
   public static ByteString encodeInt64Distribution(DistributionData data) {
-    ByteStringOutputStream output = new ByteStringOutputStream();
-    try {
-      VARINT_CODER.encode(data.count(), output);
-      VARINT_CODER.encode(data.sum(), output);
-      VARINT_CODER.encode(data.min(), output);
-      VARINT_CODER.encode(data.max(), output);
-    } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
-    return output.toByteString();
+    byte[] buf = new byte[40];
+    int pos = writeVarLong(data.count(), buf, 0);
+    pos = writeVarLong(data.sum(), buf, pos);
+    pos = writeVarLong(data.min(), buf, pos);
+    pos = writeVarLong(data.max(), buf, pos);
+    return ByteString.copyFrom(buf, 0, pos);
   }
 
   /** Decodes from {@link MonitoringInfoConstants.TypeUrns#DISTRIBUTION_INT64_TYPE}. */
@@ -87,14 +102,10 @@ public class MonitoringInfoEncodings {
 
   /** Encodes to {@link MonitoringInfoConstants.TypeUrns#LATEST_INT64_TYPE}. */
   public static ByteString encodeInt64Gauge(GaugeData data) {
-    ByteStringOutputStream output = new ByteStringOutputStream();
-    try {
-      VARINT_CODER.encode(data.timestamp().getMillis(), output);
-      VARINT_CODER.encode(data.value(), output);
-    } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
-    return output.toByteString();
+    byte[] buf = new byte[20];
+    int pos = writeVarLong(data.timestamp().getMillis(), buf, 0);
+    pos = writeVarLong(data.value(), buf, pos);
+    return ByteString.copyFrom(buf, 0, pos);
   }
 
   /** Decodes from {@link MonitoringInfoConstants.TypeUrns#LATEST_INT64_TYPE}. */
@@ -144,13 +155,12 @@ public class MonitoringInfoEncodings {
 
   /** Encodes to {@link MonitoringInfoConstants.TypeUrns#SUM_INT64_TYPE}. */
   public static ByteString encodeInt64Counter(long value) {
-    ByteStringOutputStream output = new ByteStringOutputStream();
-    try {
-      VARINT_CODER.encode(value, output);
-    } catch (IOException e) {
-      throw new RuntimeException(e);
+    if (value >= 0 && value < SMALL_INT64_CACHE_SIZE) {
+      return SMALL_INT64_ENCODINGS[(int) value];
     }
-    return output.toByteString();
+    byte[] buf = new byte[10];
+    int len = writeVarLong(value, buf, 0);
+    return ByteString.copyFrom(buf, 0, len);
   }
 
   /** Decodes from {@link MonitoringInfoConstants.TypeUrns#SUM_INT64_TYPE}. */

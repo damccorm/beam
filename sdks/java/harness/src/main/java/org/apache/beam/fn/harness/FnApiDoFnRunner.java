@@ -248,8 +248,17 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
    */
   private final Object splitLock = new Object();
 
+  private static final int LINEAR_STATE_SPEC_LIMIT = 8;
+  private static final String[] EMPTY_STATE_SPEC_IDS = new String[0];
+  private static final StateSpec<?>[] EMPTY_STATE_SPECS = new StateSpec<?>[0];
+
   private final DoFnSchemaInformation doFnSchemaInformation;
   private final Map<String, PCollectionView<?>> sideInputMapping;
+  // Pre-resolved @StateId fields (DoFnSignatures enforces they are final and unique) to avoid
+  // per-element UnmodifiableMap lookup and Field.get reflection.
+  private final String[] stateSpecIds;
+  private final StateSpec<?>[] stateSpecs;
+  private final @Nullable Map<String, StateSpec<?>> stateSpecMap;
 
   // The member variables below are only valid for the lifetime of certain methods.
   /** Only valid during {@code processElement...} methods, null otherwise. */
@@ -446,8 +455,45 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     this.sideInputMapping = ParDoTranslation.getSideInputMapping(parDoPayload);
     this.doFnInvoker = DoFnInvokers.tryInvokeSetupFor(doFn, pipelineOptions);
 
+    Map<String, StateDeclaration> stateDeclarations = doFnSignature.stateDeclarations();
+    if (stateDeclarations.isEmpty()) {
+      this.stateSpecIds = EMPTY_STATE_SPEC_IDS;
+      this.stateSpecs = EMPTY_STATE_SPECS;
+      this.stateSpecMap = null;
+    } else if (stateDeclarations.size() <= LINEAR_STATE_SPEC_LIMIT) {
+      String[] ids = new String[stateDeclarations.size()];
+      StateSpec<?>[] specs = new StateSpec<?>[stateDeclarations.size()];
+      int idx = 0;
+      for (Map.Entry<String, StateDeclaration> entry : stateDeclarations.entrySet()) {
+        ids[idx] = entry.getKey();
+        try {
+          specs[idx] = (StateSpec<?>) entry.getValue().field().get(doFn);
+        } catch (IllegalAccessException e) {
+          throw new RuntimeException(e);
+        }
+        idx++;
+      }
+      this.stateSpecIds = ids;
+      this.stateSpecs = specs;
+      this.stateSpecMap = null;
+    } else {
+      Map<String, StateSpec<?>> map = Maps.newHashMapWithExpectedSize(stateDeclarations.size());
+      for (Map.Entry<String, StateDeclaration> entry : stateDeclarations.entrySet()) {
+        try {
+          map.put(entry.getKey(), (StateSpec<?>) entry.getValue().field().get(doFn));
+        } catch (IllegalAccessException e) {
+          throw new RuntimeException(e);
+        }
+      }
+      this.stateSpecIds = EMPTY_STATE_SPEC_IDS;
+      this.stateSpecs = EMPTY_STATE_SPECS;
+      this.stateSpecMap = map;
+    }
+
     this.startBundleArgumentProvider = new StartBundleArgumentProvider();
-    addStartFunction.accept(this::startBundle);
+    if (doFnSignature.startBundle() != null) {
+      addStartFunction.accept(this::startBundle);
+    }
 
     String mainInput;
     try {
@@ -484,7 +530,15 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     addPCollectionConsumer.accept(pTransform.getInputsOrThrow(mainInput), mainInputConsumer);
 
     this.finishBundleArgumentProvider = new FinishBundleArgumentProvider();
-    addFinishFunction.accept(this::finishBundle);
+    if (doFnSignature.finishBundle() != null
+        || !timerFamilyInfos.isEmpty()
+        || doFnSignature.usesState()
+        || doFnSignature.usesTimers()
+        || parDoPayload.getStateSpecsCount() > 0
+        || parDoPayload.getSideInputsCount() > 0
+        || !sideInputMapping.isEmpty()) {
+      addFinishFunction.accept(this::finishBundle);
+    }
     addTearDownFunction.accept(this::tearDown);
 
     workCompletedShortId =
@@ -1284,7 +1338,9 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
       timerBundleTracker.outputTimers(outboundTimerReceivers::get);
     }
 
-    doFnInvoker.invokeFinishBundle(finishBundleArgumentProvider);
+    if (doFnSignature.finishBundle() != null) {
+      doFnInvoker.invokeFinishBundle(finishBundleArgumentProvider);
+    }
 
     this.stateAccessor.finalizeState();
   }
@@ -1814,20 +1870,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     @Override
     public State state(String stateId, boolean alwaysFetched) {
-      StateDeclaration stateDeclaration = doFnSignature.stateDeclarations().get(stateId);
-      checkNotNull(stateDeclaration, "No state declaration found for %s", stateId);
-      StateSpec<?> spec;
-      try {
-        spec = (StateSpec<?>) stateDeclaration.field().get(doFn);
-      } catch (IllegalAccessException e) {
-        throw new RuntimeException(e);
-      }
-      State state = spec.bind(stateId, stateAccessor);
-      if (alwaysFetched) {
-        return (State) ((ReadableState) state).readLater();
-      } else {
-        return state;
-      }
+      return bindState(stateId, alwaysFetched);
     }
 
     @Override
@@ -2003,6 +2046,36 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
     public TimerMap timerFamily(String timerFamilyId) {
       throw new UnsupportedOperationException(
           "Cannot access timerFamily in non-window observing context.");
+    }
+  }
+
+  private State bindState(String stateId, boolean alwaysFetched) {
+    StateSpec<?> spec = null;
+    String[] ids = this.stateSpecIds;
+    if (ids.length > 0) {
+      for (int i = 0; i < ids.length; i++) {
+        if (ids[i].equals(stateId)) {
+          spec = stateSpecs[i];
+          break;
+        }
+      }
+    } else if (stateSpecMap != null) {
+      spec = stateSpecMap.get(stateId);
+    }
+    if (spec == null) {
+      StateDeclaration stateDeclaration = doFnSignature.stateDeclarations().get(stateId);
+      checkNotNull(stateDeclaration, "No state declaration found for %s", stateId);
+      try {
+        spec = (StateSpec<?>) stateDeclaration.field().get(doFn);
+      } catch (IllegalAccessException e) {
+        throw new RuntimeException(e);
+      }
+    }
+    State state = spec.bind(stateId, stateAccessor);
+    if (alwaysFetched) {
+      return (State) ((ReadableState) state).readLater();
+    } else {
+      return state;
     }
   }
 
@@ -2602,20 +2675,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     @Override
     public State state(String stateId, boolean alwaysFetched) {
-      StateDeclaration stateDeclaration = doFnSignature.stateDeclarations().get(stateId);
-      checkNotNull(stateDeclaration, "No state declaration found for %s", stateId);
-      StateSpec<?> spec;
-      try {
-        spec = (StateSpec<?>) stateDeclaration.field().get(doFn);
-      } catch (IllegalAccessException e) {
-        throw new RuntimeException(e);
-      }
-      State state = spec.bind(stateId, stateAccessor);
-      if (alwaysFetched) {
-        return (State) ((ReadableState) state).readLater();
-      } else {
-        return state;
-      }
+      return bindState(stateId, alwaysFetched);
     }
 
     @Override
@@ -2953,20 +3013,7 @@ public class FnApiDoFnRunner<InputT, RestrictionT, PositionT, WatermarkEstimator
 
     @Override
     public State state(String stateId, boolean alwaysFetched) {
-      StateDeclaration stateDeclaration = doFnSignature.stateDeclarations().get(stateId);
-      checkNotNull(stateDeclaration, "No state declaration found for %s", stateId);
-      StateSpec<?> spec;
-      try {
-        spec = (StateSpec<?>) stateDeclaration.field().get(doFn);
-      } catch (IllegalAccessException e) {
-        throw new RuntimeException(e);
-      }
-      State state = spec.bind(stateId, stateAccessor);
-      if (alwaysFetched) {
-        return (State) ((ReadableState) state).readLater();
-      } else {
-        return state;
-      }
+      return bindState(stateId, alwaysFetched);
     }
 
     @Override

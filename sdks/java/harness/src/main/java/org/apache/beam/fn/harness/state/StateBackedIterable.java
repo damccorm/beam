@@ -42,6 +42,7 @@ import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateKey;
 import org.apache.beam.model.fnexecution.v1.BeamFnApi.StateRequest;
 import org.apache.beam.sdk.coders.IterableLikeCoder;
 import org.apache.beam.sdk.fn.stream.PrefetchableIterable;
+import org.apache.beam.sdk.fn.stream.PrefetchableIterator;
 import org.apache.beam.sdk.fn.stream.PrefetchableIterators;
 import org.apache.beam.sdk.options.PipelineOptions;
 import org.apache.beam.sdk.util.BufferedElementCountingOutputStream;
@@ -187,8 +188,12 @@ public class StateBackedIterable<T>
 
   @Override
   protected ElementByteSizeObservableIterator<T> createIterator() {
+    PrefetchableIterator<T> suffixIterator = suffix.iterator();
+    if (!prefix.isEmpty()) {
+      suffixIterator.prefetch();
+    }
     return new WrappedObservingIterator<>(
-        PrefetchableIterators.concat(prefix.iterator(), suffix.iterator()), elemCoder);
+        PrefetchableIterators.concat(prefix.iterator(), suffixIterator), elemCoder);
   }
 
   protected Object writeReplace() throws ObjectStreamException {

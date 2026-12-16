@@ -25,6 +25,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.math.LongMath;
+import com.google.common.util.concurrent.ThreadFactoryBuilder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -35,6 +37,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import javax.annotation.Nullable;
 import org.apache.beam.fn.harness.Cache;
 import org.apache.beam.fn.harness.Cache.Shrinkable;
@@ -110,6 +114,23 @@ public class StateFetchingIterators {
     return new UncachedStateIterable<>(beamFnStateClient, stateRequestForFirstChunk, valueCoder);
   }
 
+  /**
+   * Optional capability implemented by bundle-scoped {@link BeamFnStateClient} wrappers so
+   * background prefetch callbacks never issue a {@link StateRequest} after the originating bundle
+   * has closed (or on a subsequent bundle reusing the same wrapper).
+   */
+  public interface BundleScopedStateClient {
+    long currentBundleEpoch();
+
+    /**
+     * Issues {@code requestBuilder} atomically iff the bundle is still active at {@code
+     * expectedEpoch}; returns {@code null} without sending a request otherwise.
+     */
+    @Nullable
+    CompletableFuture<StateResponse> tryHandleForEpoch(
+        long expectedEpoch, StateRequest.Builder requestBuilder);
+  }
+
   private static class UncachedStateIterable<T> extends PrefetchableIterables.Default<T> {
     private final BeamFnStateClient beamFnStateClient;
     private final StateRequest stateRequestForFirstChunk;
@@ -128,7 +149,7 @@ public class StateFetchingIterators {
     public PrefetchableIterator<T> createIterator() {
       return new DataStreamDecoder<>(
           valueCoder,
-          new LazyBlockingStateFetchingIterator(beamFnStateClient, stateRequestForFirstChunk));
+          new PipelinedStateFetchingIterator(beamFnStateClient, stateRequestForFirstChunk));
     }
   }
 
@@ -824,6 +845,291 @@ public class StateFetchingIterators {
       }
 
       return stateResponse.getGet().getData();
+    }
+  }
+
+  /**
+   * An {@link Iterator} over Beam Fn State API chunks that pipelines up to {@code
+   * maxPrefetchChunks} (and {@code maxPrefetchBytes}) ahead once iteration starts.
+   *
+   * <p>Unlike {@link LazyBlockingStateFetchingIterator} (depth-1 prefetch), chaining subsequent
+   * {@link StateGetRequest}s asynchronously as responses arrive lets the runner stream chunks into
+   * memory during consumer-side pauses (such as Parquet row-group compression/flushes) instead of
+   * stalling on a full shuffle RPC RTT after every chunk.
+   *
+   * <p>Before the first chunk is consumed via {@link #next()}, {@link #prefetch()} fetches at most
+   * one chunk so speculative prefetches do not over-read. Chained background requests run on a
+   * dedicated daemon executor (never on the gRPC inbound direct-executor thread, avoiding deadlock
+   * on outbound flow control) and are gated by {@link BundleScopedStateClient} when available so no
+   * request escapes after bundle close.
+   */
+  @VisibleForTesting
+  static final class PipelinedStateFetchingIterator implements PrefetchableIterator<ByteString> {
+    static final int DEFAULT_MAX_PREFETCH_CHUNKS = 8;
+    static final long DEFAULT_MAX_PREFETCH_BYTES = 16L * 1024 * 1024;
+
+    private static final ExecutorService PREFETCH_EXECUTOR =
+        Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder()
+                .setDaemon(true)
+                .setNameFormat("beam-fn-state-prefetch-%d")
+                .build());
+
+    private static final class Slot {
+      final CompletableFuture<StateResponse> future;
+      int bytes;
+      boolean completed;
+
+      Slot(CompletableFuture<StateResponse> future) {
+        this.future = future;
+      }
+    }
+
+    private final Object lock = new Object();
+    private final BeamFnStateClient beamFnStateClient;
+    private final @Nullable BundleScopedStateClient scopedClient;
+    private final long bundleEpoch;
+    private final StateRequest stateRequestForFirstChunk;
+    private final int maxPrefetchChunks;
+    private final long maxPrefetchBytes;
+
+    private final ArrayDeque<Slot> queue = new ArrayDeque<>();
+    private @Nullable ByteString nextContinuationToken;
+    private boolean inFlight = false;
+    private boolean started = false;
+    private boolean failed = false;
+    private long bufferedBytes = 0L;
+    private boolean consumerEof = false;
+
+    PipelinedStateFetchingIterator(
+        BeamFnStateClient beamFnStateClient, StateRequest stateRequestForFirstChunk) {
+      this(
+          beamFnStateClient,
+          stateRequestForFirstChunk,
+          DEFAULT_MAX_PREFETCH_CHUNKS,
+          DEFAULT_MAX_PREFETCH_BYTES);
+    }
+
+    PipelinedStateFetchingIterator(
+        BeamFnStateClient beamFnStateClient,
+        StateRequest stateRequestForFirstChunk,
+        int maxPrefetchChunks,
+        long maxPrefetchBytes) {
+      checkArgument(maxPrefetchChunks >= 1, "maxPrefetchChunks must be >= 1");
+      checkArgument(maxPrefetchBytes >= 0, "maxPrefetchBytes must be >= 0");
+      this.beamFnStateClient = beamFnStateClient;
+      this.scopedClient =
+          beamFnStateClient instanceof BundleScopedStateClient
+              ? (BundleScopedStateClient) beamFnStateClient
+              : null;
+      this.bundleEpoch = this.scopedClient != null ? this.scopedClient.currentBundleEpoch() : 0L;
+      this.stateRequestForFirstChunk = stateRequestForFirstChunk;
+      this.maxPrefetchChunks = maxPrefetchChunks;
+      this.maxPrefetchBytes = maxPrefetchBytes;
+      this.nextContinuationToken = stateRequestForFirstChunk.getGet().getContinuationToken();
+    }
+
+    @Override
+    public boolean isReady() {
+      synchronized (lock) {
+        if (consumerEof) {
+          return true;
+        }
+        Slot head = queue.peekFirst();
+        return head != null && head.future.isDone();
+      }
+    }
+
+    @Override
+    public void prefetch() {
+      issueNextIfNeeded(/*fromBackground=*/ false);
+    }
+
+    @Override
+    public boolean hasNext() {
+      synchronized (lock) {
+        return !consumerEof;
+      }
+    }
+
+    @Override
+    public ByteString next() {
+      Slot head;
+      while (true) {
+        boolean needIssue = false;
+        synchronized (lock) {
+          if (consumerEof) {
+            throw new NoSuchElementException();
+          }
+          head = queue.peekFirst();
+          if (head == null) {
+            if (inFlight) {
+              try {
+                lock.wait();
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+              }
+              continue;
+            }
+            if (nextContinuationToken == null) {
+              consumerEof = true;
+              throw new NoSuchElementException();
+            }
+            needIssue = true;
+          }
+        }
+        if (needIssue) {
+          issueNextIfNeeded(/*fromBackground=*/ false);
+          continue;
+        }
+        break;
+      }
+
+      StateResponse stateResponse;
+      try {
+        stateResponse = head.future.get();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException(e);
+      } catch (ExecutionException e) {
+        synchronized (lock) {
+          if (queue.peekFirst() == head) {
+            queue.pollFirst();
+          }
+          if (head.completed) {
+            bufferedBytes -= head.bytes;
+          } else {
+            head.completed = true;
+            inFlight = false;
+            failed = true;
+            nextContinuationToken = null;
+          }
+          lock.notifyAll();
+        }
+        if (e.getCause() == null) {
+          throw new IllegalStateException(e);
+        }
+        Throwables.throwIfUnchecked(e.getCause());
+        throw new IllegalStateException(e.getCause());
+      }
+
+      boolean reachedEof;
+      synchronized (lock) {
+        if (queue.peekFirst() == head) {
+          queue.pollFirst();
+        }
+        if (head.completed) {
+          bufferedBytes -= head.bytes;
+        } else {
+          head.completed = true;
+          inFlight = false;
+          ByteString tokenFromResponse = stateResponse.getGet().getContinuationToken();
+          nextContinuationToken =
+              ByteString.EMPTY.equals(tokenFromResponse) ? null : tokenFromResponse;
+        }
+        started = true;
+        reachedEof = queue.isEmpty() && !inFlight && nextContinuationToken == null;
+        if (reachedEof) {
+          consumerEof = true;
+        }
+        lock.notifyAll();
+      }
+
+      if (!reachedEof) {
+        issueNextIfNeeded(/*fromBackground=*/ false);
+      }
+      return stateResponse.getGet().getData();
+    }
+
+    @SuppressWarnings("FutureReturnValueIgnored")
+    private void issueNextIfNeeded(boolean fromBackground) {
+      ByteString token;
+      synchronized (lock) {
+        if (inFlight || failed || nextContinuationToken == null) {
+          return;
+        }
+        int limit = started ? maxPrefetchChunks : 1;
+        if (queue.size() >= limit) {
+          return;
+        }
+        if (!queue.isEmpty() && bufferedBytes >= maxPrefetchBytes) {
+          return;
+        }
+        token = nextContinuationToken;
+        inFlight = true;
+      }
+
+      StateRequest.Builder requestBuilder =
+          stateRequestForFirstChunk
+              .toBuilder()
+              .setGet(StateGetRequest.newBuilder().setContinuationToken(token));
+      CompletableFuture<StateResponse> future;
+      try {
+        if (fromBackground && scopedClient != null) {
+          future = scopedClient.tryHandleForEpoch(bundleEpoch, requestBuilder);
+          if (future == null) {
+            synchronized (lock) {
+              inFlight = false;
+              lock.notifyAll();
+            }
+            return;
+          }
+        } else {
+          future = beamFnStateClient.handle(requestBuilder);
+        }
+      } catch (Throwable t) {
+        CompletableFuture<StateResponse> failedFuture = new CompletableFuture<>();
+        failedFuture.completeExceptionally(t);
+        Slot failedSlot = new Slot(failedFuture);
+        failedSlot.completed = true;
+        synchronized (lock) {
+          inFlight = false;
+          failed = true;
+          nextContinuationToken = null;
+          queue.addLast(failedSlot);
+          lock.notifyAll();
+        }
+        return;
+      }
+
+      Slot slot = new Slot(future);
+      synchronized (lock) {
+        queue.addLast(slot);
+        lock.notifyAll();
+      }
+      future.whenCompleteAsync((resp, err) -> onResponse(slot, resp, err), PREFETCH_EXECUTOR);
+    }
+
+    private void onResponse(
+        Slot slot, @Nullable StateResponse response, @Nullable Throwable error) {
+      boolean shouldChain = false;
+      synchronized (lock) {
+        if (slot.completed) {
+          return;
+        }
+        slot.completed = true;
+        inFlight = false;
+        if (error != null || response == null) {
+          failed = true;
+          nextContinuationToken = null;
+        } else {
+          int dataSize = response.getGet().getData().size();
+          slot.bytes = dataSize;
+          bufferedBytes += dataSize;
+          ByteString token = response.getGet().getContinuationToken();
+          if (ByteString.EMPTY.equals(token)) {
+            nextContinuationToken = null;
+          } else {
+            nextContinuationToken = token;
+            shouldChain = started;
+          }
+        }
+        lock.notifyAll();
+      }
+      if (shouldChain) {
+        issueNextIfNeeded(/*fromBackground=*/ true);
+      }
     }
   }
 }

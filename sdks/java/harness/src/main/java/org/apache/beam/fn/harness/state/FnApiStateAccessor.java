@@ -27,6 +27,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
@@ -257,9 +258,24 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   private final Coder<BoundedWindow> windowCoder;
   private final MemoizedEncodedSupplier.EncodingBuffer encodingBuffer;
 
+  private static final byte USER_STATE_KIND_BAG = 0;
+  private static final byte USER_STATE_KIND_MULTIMAP = 1;
+  private static final byte USER_STATE_KIND_ORDERED_LIST = 2;
+  private static final int LAST_USER_STATE_CACHE_SIZE = 8;
+
   private @Nullable Supplier<BoundedWindow> currentWindowSupplier;
   private @Nullable MemoizedEncodedSupplier<K> encodedCurrentKeySupplier;
   private @Nullable MemoizedEncodedSupplier<BoundedWindow> encodedCurrentWindowSupplier;
+
+  // L1 single-(key, window) cache of bound user-state objects within the current bundle, avoiding
+  // per-element StateKey protobuf allocation, HashMap.computeIfAbsent, and Function allocation for
+  // stateful DoFns processing multiple elements/states on the same key and window.
+  private @Nullable ByteString lastUserStateKey;
+  private @Nullable ByteString lastUserStateWindow;
+  private final String[] lastUserStateIds = new String[LAST_USER_STATE_CACHE_SIZE];
+  private final byte[] lastUserStateKinds = new byte[LAST_USER_STATE_CACHE_SIZE];
+  private final Object[] lastUserStateObjects = new Object[LAST_USER_STATE_CACHE_SIZE];
+  private int lastUserStateCount;
 
   public FnApiStateAccessor(
       PipelineOptions pipelineOptions,
@@ -297,6 +313,55 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
     this.encodedCurrentWindowSupplier =
         MemoizedEncodedSupplier.forWindow(currentWindowSupplier, windowCoder, encodingBuffer);
+    clearLastUserStateCache();
+  }
+
+  private @Nullable Object lookupLastUserState(
+      byte kind, String id, ByteString encodedKey, ByteString encodedWindow) {
+    if (lastUserStateKey != null
+        && encodedKey.equals(lastUserStateKey)
+        && encodedWindow.equals(lastUserStateWindow)) {
+      // Refresh references so subsequent lookups in the same element hit ByteString's `==` fast path
+      this.lastUserStateKey = encodedKey;
+      this.lastUserStateWindow = encodedWindow;
+      for (int i = 0; i < lastUserStateCount; i++) {
+        if (lastUserStateKinds[i] == kind && lastUserStateIds[i].equals(id)) {
+          return lastUserStateObjects[i];
+        }
+      }
+      return null;
+    }
+    if (lastUserStateCount > 0) {
+      Arrays.fill(lastUserStateIds, 0, lastUserStateCount, null);
+      Arrays.fill(lastUserStateObjects, 0, lastUserStateCount, null);
+      lastUserStateCount = 0;
+    }
+    this.lastUserStateKey = encodedKey;
+    this.lastUserStateWindow = encodedWindow;
+    return null;
+  }
+
+  private void recordLastUserState(
+      byte kind, String id, ByteString encodedKey, ByteString encodedWindow, Object state) {
+    if (lastUserStateCount < LAST_USER_STATE_CACHE_SIZE
+        && lastUserStateKey != null
+        && encodedKey.equals(lastUserStateKey)
+        && encodedWindow.equals(lastUserStateWindow)) {
+      lastUserStateKinds[lastUserStateCount] = kind;
+      lastUserStateIds[lastUserStateCount] = id;
+      lastUserStateObjects[lastUserStateCount] = state;
+      lastUserStateCount++;
+    }
+  }
+
+  private void clearLastUserStateCache() {
+    if (lastUserStateCount > 0) {
+      Arrays.fill(lastUserStateIds, 0, lastUserStateCount, null);
+      Arrays.fill(lastUserStateObjects, 0, lastUserStateCount, null);
+      lastUserStateCount = 0;
+    }
+    lastUserStateKey = null;
+    lastUserStateWindow = null;
   }
 
   @Override
@@ -408,51 +473,39 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   @Override
   public <T> ValueState<T> bindValue(String id, StateSpec<ValueState<T>> spec, Coder<T> coder) {
-    return (ValueState<T>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupLastUserState(USER_STATE_KIND_BAG, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (ValueState<T>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
+            createBagUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
-                return new ValueState<T>() {
-                  private final BagUserState<T> impl = createBagUserState(key, coder);
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-
-                  @Override
-                  public void write(T input) {
-                    impl.clear();
-                    impl.append(input);
-                  }
-
-                  @Override
-                  public T read() {
-                    Iterator<T> value = impl.get().iterator();
-                    if (value.hasNext()) {
-                      return value.next();
-                    } else {
-                      return null;
-                    }
-                  }
-
-                  @Override
-                  public ValueState<T> readLater() {
-                    impl.get().prefetch();
-                    return this;
-                  }
-                };
+                CachingValueState<T> state =
+                    new CachingValueState<>(newBagUserState(key, coder));
+                stateFinalizers.add(state::flushAndClose);
+                return state;
               }
             });
+    recordLastUserState(USER_STATE_KIND_BAG, id, encodedKey, encodedWindow, state);
+    return (ValueState<T>) state;
   }
 
   @Override
   public <T> BagState<T> bindBag(String id, StateSpec<BagState<T>> spec, Coder<T> elemCoder) {
-    return (BagState<T>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupLastUserState(USER_STATE_KIND_BAG, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (BagState<T>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
+            createBagUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
@@ -497,6 +550,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+    recordLastUserState(USER_STATE_KIND_BAG, id, encodedKey, encodedWindow, state);
+    return (BagState<T>) state;
   }
 
   /**
@@ -515,9 +570,15 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
 
   @Override
   public <T> SetState<T> bindSet(String id, StateSpec<SetState<T>> spec, Coder<T> elemCoder) {
-    return (SetState<T>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupLastUserState(USER_STATE_KIND_MULTIMAP, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (SetState<T>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
+            createMultimapKeysUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
@@ -595,6 +656,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+    recordLastUserState(USER_STATE_KIND_MULTIMAP, id, encodedKey, encodedWindow, state);
+    return (SetState<T>) state;
   }
 
   @Override
@@ -603,9 +666,15 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       StateSpec<MapState<KeyT, ValueT>> spec,
       Coder<KeyT> mapKeyCoder,
       Coder<ValueT> mapValueCoder) {
-    return (MapState<KeyT, ValueT>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupLastUserState(USER_STATE_KIND_MULTIMAP, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (MapState<KeyT, ValueT>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
+            createMultimapKeysUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
@@ -734,6 +803,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+    recordLastUserState(USER_STATE_KIND_MULTIMAP, id, encodedKey, encodedWindow, state);
+    return (MapState<KeyT, ValueT>) state;
   }
 
   @Override
@@ -742,9 +813,15 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       StateSpec<MultimapState<KeyT, ValueT>> spec,
       Coder<KeyT> keyCoder,
       Coder<ValueT> valueCoder) {
-    return (MultimapState<KeyT, ValueT>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupLastUserState(USER_STATE_KIND_MULTIMAP, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (MultimapState<KeyT, ValueT>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createMultimapKeysUserStateKey(id),
+            createMultimapKeysUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey stateKey) {
@@ -849,14 +926,23 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+    recordLastUserState(USER_STATE_KIND_MULTIMAP, id, encodedKey, encodedWindow, state);
+    return (MultimapState<KeyT, ValueT>) state;
   }
 
   @Override
   public <T> OrderedListState<T> bindOrderedList(
       String id, StateSpec<OrderedListState<T>> spec, Coder<T> elemCoder) {
-    return (OrderedListState<T>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached =
+        lookupLastUserState(USER_STATE_KIND_ORDERED_LIST, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (OrderedListState<T>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createOrderedListUserStateKey(id),
+            createOrderedListUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
@@ -924,6 +1010,8 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
                 };
               }
             });
+    recordLastUserState(USER_STATE_KIND_ORDERED_LIST, id, encodedKey, encodedWindow, state);
+    return (OrderedListState<T>) state;
   }
 
   @Override
@@ -932,90 +1020,28 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
       StateSpec<CombiningState<ElementT, AccumT, ResultT>> spec,
       Coder<AccumT> accumCoder,
       CombineFn<ElementT, AccumT, ResultT> combineFn) {
-    return (CombiningState<ElementT, AccumT, ResultT>)
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    Object cached = lookupLastUserState(USER_STATE_KIND_BAG, id, encodedKey, encodedWindow);
+    if (cached != null) {
+      return (CombiningState<ElementT, AccumT, ResultT>) cached;
+    }
+    Object state =
         stateKeyObjectCache.computeIfAbsent(
-            createBagUserStateKey(id),
+            createBagUserStateKey(id, encodedKey, encodedWindow),
             new Function<StateKey, Object>() {
               @Override
               public Object apply(StateKey key) {
                 // TODO: Support squashing accumulators depending on whether we know of all
                 // remote accumulators and local accumulators or just local accumulators.
-                return new CombiningState<ElementT, AccumT, ResultT>() {
-                  private final BagUserState<AccumT> impl = createBagUserState(key, accumCoder);
-
-                  @Override
-                  public AccumT getAccum() {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-                    if (iterator.hasNext()) {
-                      return iterator.next();
-                    }
-                    return combineFn.createAccumulator();
-                  }
-
-                  @Override
-                  public void addAccum(AccumT accum) {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-
-                    // Only merge if there was a prior value
-                    if (iterator.hasNext()) {
-                      accum = combineFn.mergeAccumulators(ImmutableList.of(iterator.next(), accum));
-                      // Since there was a prior value, we need to clear.
-                      impl.clear();
-                    }
-
-                    impl.append(accum);
-                  }
-
-                  @Override
-                  public AccumT mergeAccumulators(Iterable<AccumT> accumulators) {
-                    return combineFn.mergeAccumulators(accumulators);
-                  }
-
-                  @Override
-                  public CombiningState<ElementT, AccumT, ResultT> readLater() {
-                    impl.get().prefetch();
-                    return this;
-                  }
-
-                  @Override
-                  public ResultT read() {
-                    Iterator<AccumT> iterator = impl.get().iterator();
-                    if (iterator.hasNext()) {
-                      return combineFn.extractOutput(iterator.next());
-                    }
-                    return combineFn.defaultValue();
-                  }
-
-                  @Override
-                  public void add(ElementT value) {
-                    AccumT newAccumulator = combineFn.addInput(getAccum(), value);
-                    impl.clear();
-                    impl.append(newAccumulator);
-                  }
-
-                  @Override
-                  public ReadableState<Boolean> isEmpty() {
-                    return new ReadableState<Boolean>() {
-                      @Override
-                      public @Nullable Boolean read() {
-                        return !impl.get().iterator().hasNext();
-                      }
-
-                      @Override
-                      public ReadableState<Boolean> readLater() {
-                        impl.get().prefetch();
-                        return this;
-                      }
-                    };
-                  }
-
-                  @Override
-                  public void clear() {
-                    impl.clear();
-                  }
-                };
+                CachingCombiningState<ElementT, AccumT, ResultT> state =
+                    new CachingCombiningState<>(newBagUserState(key, accumCoder), combineFn);
+                stateFinalizers.add(state::flushAndClose);
+                return state;
               }
             });
+    recordLastUserState(USER_STATE_KIND_BAG, id, encodedKey, encodedWindow, state);
+    return (CombiningState<ElementT, AccumT, ResultT>) state;
   }
 
   @Override
@@ -1177,16 +1203,227 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     return Caches.subCache(bundleCache.get(), stateKey);
   }
 
+  private <T> BagUserState<T> newBagUserState(StateKey stateKey, Coder<T> valueCoder) {
+    return new BagUserState<>(
+        getCacheFor(stateKey),
+        beamFnStateClient,
+        processBundleInstructionId.get(),
+        stateKey,
+        valueCoder);
+  }
+
   private <T> BagUserState<T> createBagUserState(StateKey stateKey, Coder<T> valueCoder) {
-    BagUserState<T> rval =
-        new BagUserState<>(
-            getCacheFor(stateKey),
-            beamFnStateClient,
-            processBundleInstructionId.get(),
-            stateKey,
-            valueCoder);
+    BagUserState<T> rval = newBagUserState(stateKey, valueCoder);
     stateFinalizers.add(rval::asyncClose);
     return rval;
+  }
+
+  /**
+   * Single-element write-back cache over {@link BagUserState} for {@link ValueState}, avoiding
+   * per-element {@code PrefetchableIterables.limit} wrapping and {@code ArrayList} reallocation.
+   */
+  private static final class CachingValueState<T> implements ValueState<T> {
+    private final BagUserState<T> impl;
+    private boolean loaded;
+    private boolean present;
+    private boolean dirty;
+    private @Nullable T cachedValue;
+
+    CachingValueState(BagUserState<T> impl) {
+      this.impl = impl;
+    }
+
+    private void ensureLoaded() {
+      impl.checkNotClosed();
+      if (!loaded) {
+        Iterator<T> iterator = impl.get().iterator();
+        if (iterator.hasNext()) {
+          cachedValue = iterator.next();
+          present = true;
+        } else {
+          cachedValue = null;
+          present = false;
+        }
+        loaded = true;
+      }
+    }
+
+    @Override
+    public void clear() {
+      impl.checkNotClosed();
+      loaded = true;
+      present = false;
+      cachedValue = null;
+      dirty = true;
+    }
+
+    @Override
+    public void write(T input) {
+      impl.checkNotClosed();
+      loaded = true;
+      present = true;
+      cachedValue = input;
+      dirty = true;
+    }
+
+    @Override
+    public @Nullable T read() {
+      ensureLoaded();
+      return present ? cachedValue : null;
+    }
+
+    @Override
+    public ValueState<T> readLater() {
+      impl.checkNotClosed();
+      if (!loaded) {
+        impl.get().prefetch();
+      }
+      return this;
+    }
+
+    void flushAndClose() throws Exception {
+      if (dirty) {
+        impl.clear();
+        if (present) {
+          impl.append(cachedValue);
+        }
+        dirty = false;
+      }
+      impl.asyncClose();
+    }
+  }
+
+  /**
+   * Single-accumulator write-back cache over {@link BagUserState} for {@link CombiningState},
+   * avoiding per-element {@code PrefetchableIterables.limit} wrapping and {@code ArrayList}
+   * reallocation on every {@link #add}, {@link #read}, and {@link #readLater}.
+   */
+  private static final class CachingCombiningState<ElementT, AccumT, ResultT>
+      implements CombiningState<ElementT, AccumT, ResultT> {
+    private final BagUserState<AccumT> impl;
+    private final CombineFn<ElementT, AccumT, ResultT> combineFn;
+    private boolean loaded;
+    private boolean present;
+    private boolean dirty;
+    private boolean needsClear;
+    private @Nullable AccumT cachedAccum;
+
+    CachingCombiningState(
+        BagUserState<AccumT> impl, CombineFn<ElementT, AccumT, ResultT> combineFn) {
+      this.impl = impl;
+      this.combineFn = combineFn;
+    }
+
+    private void ensureLoaded() {
+      impl.checkNotClosed();
+      if (!loaded) {
+        Iterator<AccumT> iterator = impl.get().iterator();
+        if (iterator.hasNext()) {
+          cachedAccum = iterator.next();
+          present = true;
+        } else {
+          cachedAccum = null;
+          present = false;
+        }
+        loaded = true;
+      }
+    }
+
+    @Override
+    public AccumT getAccum() {
+      ensureLoaded();
+      return present ? cachedAccum : combineFn.createAccumulator();
+    }
+
+    @Override
+    public void addAccum(AccumT accum) {
+      ensureLoaded();
+      // Only merge if there was a prior value.
+      if (present) {
+        AccumT merged = combineFn.mergeAccumulators(ImmutableList.of(cachedAccum, accum));
+        cachedAccum = merged;
+        // Since there was a prior value, we need to clear.
+        needsClear = true;
+      } else {
+        cachedAccum = accum;
+        present = true;
+      }
+      dirty = true;
+    }
+
+    @Override
+    public AccumT mergeAccumulators(Iterable<AccumT> accumulators) {
+      return combineFn.mergeAccumulators(accumulators);
+    }
+
+    @Override
+    public CombiningState<ElementT, AccumT, ResultT> readLater() {
+      impl.checkNotClosed();
+      if (!loaded) {
+        impl.get().prefetch();
+      }
+      return this;
+    }
+
+    @Override
+    public ResultT read() {
+      ensureLoaded();
+      return present ? combineFn.extractOutput(cachedAccum) : combineFn.defaultValue();
+    }
+
+    @Override
+    public void add(ElementT value) {
+      ensureLoaded();
+      AccumT base = present ? cachedAccum : combineFn.createAccumulator();
+      AccumT newAccumulator = combineFn.addInput(base, value);
+      cachedAccum = newAccumulator;
+      present = true;
+      dirty = true;
+      needsClear = true;
+    }
+
+    @Override
+    public ReadableState<Boolean> isEmpty() {
+      return new ReadableState<Boolean>() {
+        @Override
+        public @Nullable Boolean read() {
+          ensureLoaded();
+          return !present;
+        }
+
+        @Override
+        public ReadableState<Boolean> readLater() {
+          impl.checkNotClosed();
+          if (!loaded) {
+            impl.get().prefetch();
+          }
+          return this;
+        }
+      };
+    }
+
+    @Override
+    public void clear() {
+      impl.checkNotClosed();
+      loaded = true;
+      present = false;
+      cachedAccum = null;
+      dirty = true;
+      needsClear = true;
+    }
+
+    void flushAndClose() throws Exception {
+      if (dirty) {
+        if (needsClear) {
+          impl.clear();
+        }
+        if (present) {
+          impl.append(cachedAccum);
+        }
+        dirty = false;
+      }
+      impl.asyncClose();
+    }
   }
 
   // Shared base for implementation of cache keys with the same
@@ -1247,11 +1484,18 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
   }
 
   private StateKey createBagUserStateKey(String stateId) {
+    ByteString encodedWindow = encodedCurrentWindowSupplier.get();
+    ByteString encodedKey = encodedCurrentKeySupplier.get();
+    return createBagUserStateKey(stateId, encodedKey, encodedWindow);
+  }
+
+  private StateKey createBagUserStateKey(
+      String stateId, ByteString encodedKey, ByteString encodedWindow) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getBagUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
+        .setWindow(encodedWindow)
+        .setKey(encodedKey)
         .setTransformId(ptransformId)
         .setUserStateId(stateId);
     return builder.build();
@@ -1282,12 +1526,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private StateKey createMultimapKeysUserStateKey(String stateId) {
+  private StateKey createMultimapKeysUserStateKey(
+      String stateId, ByteString encodedKey, ByteString encodedWindow) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getMultimapKeysUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
+        .setWindow(encodedWindow)
+        .setKey(encodedKey)
         .setTransformId(ptransformId)
         .setUserStateId(stateId);
     return builder.build();
@@ -1317,12 +1562,13 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     }
   }
 
-  private StateKey createOrderedListUserStateKey(String stateId) {
+  private StateKey createOrderedListUserStateKey(
+      String stateId, ByteString encodedKey, ByteString encodedWindow) {
     StateKey.Builder builder = StateKey.newBuilder();
     builder
         .getOrderedListUserStateBuilder()
-        .setWindow(encodedCurrentWindowSupplier.get())
-        .setKey(encodedCurrentKeySupplier.get())
+        .setWindow(encodedWindow)
+        .setKey(encodedKey)
         .setTransformId(ptransformId)
         .setUserStateId(stateId);
     return builder.build();
@@ -1342,6 +1588,7 @@ public class FnApiStateAccessor<K> implements SideInputReader, StateBinder {
     } finally {
       stateFinalizers.clear();
       stateKeyObjectCache.clear();
+      clearLastUserStateCache();
       if (encodedCurrentKeySupplier != null) {
         encodedCurrentKeySupplier.reset();
       }

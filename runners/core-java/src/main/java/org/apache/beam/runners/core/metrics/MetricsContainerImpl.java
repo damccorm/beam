@@ -87,6 +87,26 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
 
   private final boolean isProcessWide;
 
+  private static final int BIT_COUNTERS = 1;
+  private static final int BIT_DISTRIBUTIONS = 1 << 1;
+  private static final int BIT_GAUGES = 1 << 2;
+  private static final int BIT_STRING_SETS = 1 << 3;
+  private static final int BIT_BOUNDED_TRIES = 1 << 4;
+  private static final int BIT_HISTOGRAMS = 1 << 5;
+  private static final Object NO_SHORT_ID = new Object();
+
+  private static final class ShortIdCache {
+    final Object[] snap;
+    final ShortIdMap shortIdMap;
+    final @Nullable Object[] ids;
+
+    ShortIdCache(Object[] snap, ShortIdMap shortIdMap) {
+      this.snap = snap;
+      this.shortIdMap = shortIdMap;
+      this.ids = new Object[snap.length >>> 1];
+    }
+  }
+
   private MetricsMap<MetricName, CounterCell> counters = new MetricsMap<>(CounterCell::new);
 
   private MetricsMap<MetricName, DistributionCell> distributions =
@@ -101,6 +121,18 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
 
   private MetricsMap<MetricName, BoundedTrieCell> boundedTries =
       new MetricsMap<>(BoundedTrieCell::new);
+
+  // Monotonically growing bitmask of MetricsMaps that may be non-empty (all 6 maps are
+  // append-only). Lets populateMonitoringData/reset/commitUpdates skip 6 separate MetricsMap
+  // pointer chases and volatile reads with a single volatile read on this object.
+  private volatile int nonEmptyMask = 0;
+
+  private transient volatile @Nullable ShortIdCache counterShortIdCache;
+  private transient volatile @Nullable ShortIdCache distributionShortIdCache;
+
+  private synchronized void markNonEmpty(int bits) {
+    nonEmptyMask |= bits;
+  }
 
   private MetricsContainerImpl(@Nullable String stepName, boolean isProcessWide) {
     this.stepName = stepName;
@@ -133,12 +165,46 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
     if (this.isProcessWide) {
       throw new RuntimeException("Process Wide metric containers must not be reset");
     }
-    counters.forEachValue(CounterCell::reset);
-    distributions.forEachValue(DistributionCell::reset);
-    gauges.forEachValue(GaugeCell::reset);
-    histograms.forEachValue(HistogramCell::reset);
-    stringSets.forEachValue(StringSetCell::reset);
-    boundedTries.forEachValue(BoundedTrieCell::reset);
+    int mask = nonEmptyMask;
+    if (mask == 0) {
+      return;
+    }
+    if ((mask & BIT_COUNTERS) != 0) {
+      Object[] snap = counters.snapshot();
+      for (int i = 1; i < snap.length; i += 2) {
+        ((CounterCell) snap[i]).reset();
+      }
+    }
+    if ((mask & BIT_DISTRIBUTIONS) != 0) {
+      Object[] snap = distributions.snapshot();
+      for (int i = 1; i < snap.length; i += 2) {
+        ((DistributionCell) snap[i]).reset();
+      }
+    }
+    if ((mask & BIT_GAUGES) != 0) {
+      Object[] snap = gauges.snapshot();
+      for (int i = 1; i < snap.length; i += 2) {
+        ((GaugeCell) snap[i]).reset();
+      }
+    }
+    if ((mask & BIT_HISTOGRAMS) != 0 && !histograms.isEmpty()) {
+      Object[] snap = histograms.snapshot();
+      for (int i = 1; i < snap.length; i += 2) {
+        ((HistogramCell) snap[i]).reset();
+      }
+    }
+    if ((mask & BIT_STRING_SETS) != 0) {
+      Object[] snap = stringSets.snapshot();
+      for (int i = 1; i < snap.length; i += 2) {
+        ((StringSetCell) snap[i]).reset();
+      }
+    }
+    if ((mask & BIT_BOUNDED_TRIES) != 0) {
+      Object[] snap = boundedTries.snapshot();
+      for (int i = 1; i < snap.length; i += 2) {
+        ((BoundedTrieCell) snap[i]).reset();
+      }
+    }
   }
 
   /**
@@ -147,7 +213,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    */
   @Override
   public CounterCell getCounter(MetricName metricName) {
-    return counters.get(metricName);
+    CounterCell cell = counters.get(metricName);
+    if ((nonEmptyMask & BIT_COUNTERS) == 0) {
+      markNonEmpty(BIT_COUNTERS);
+    }
+    return cell;
   }
 
   /**
@@ -164,7 +234,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    */
   @Override
   public DistributionCell getDistribution(MetricName metricName) {
-    return distributions.get(metricName);
+    DistributionCell cell = distributions.get(metricName);
+    if ((nonEmptyMask & BIT_DISTRIBUTIONS) == 0) {
+      markNonEmpty(BIT_DISTRIBUTIONS);
+    }
+    return cell;
   }
 
   /**
@@ -181,7 +255,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    */
   @Override
   public HistogramCell getHistogram(MetricName metricName, HistogramData.BucketType bucketType) {
-    return histograms.get(KV.of(metricName, bucketType));
+    HistogramCell cell = histograms.get(KV.of(metricName, bucketType));
+    if ((nonEmptyMask & BIT_HISTOGRAMS) == 0) {
+      markNonEmpty(BIT_HISTOGRAMS);
+    }
+    return cell;
   }
 
   /**
@@ -199,7 +277,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    */
   @Override
   public GaugeCell getGauge(MetricName metricName) {
-    return gauges.get(metricName);
+    GaugeCell cell = gauges.get(metricName);
+    if ((nonEmptyMask & BIT_GAUGES) == 0) {
+      markNonEmpty(BIT_GAUGES);
+    }
+    return cell;
   }
 
   /**
@@ -215,7 +297,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    */
   @Override
   public StringSetCell getStringSet(MetricName metricName) {
-    return stringSets.get(metricName);
+    StringSetCell cell = stringSets.get(metricName);
+    if ((nonEmptyMask & BIT_STRING_SETS) == 0) {
+      markNonEmpty(BIT_STRING_SETS);
+    }
+    return cell;
   }
 
   /**
@@ -232,7 +318,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    */
   @Override
   public BoundedTrieCell getBoundedTrie(MetricName metricName) {
-    return boundedTries.get(metricName);
+    BoundedTrieCell cell = boundedTries.get(metricName);
+    if ((nonEmptyMask & BIT_BOUNDED_TRIES) == 0) {
+      markNonEmpty(BIT_BOUNDED_TRIES);
+    }
+    return cell;
   }
 
   /**
@@ -244,6 +334,10 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
   }
 
   public MetricsMap<KV<MetricName, HistogramData.BucketType>, HistogramCell> getHistogram() {
+    // Callers may insert directly into the returned map, so conservatively mark the bit now.
+    if ((nonEmptyMask & BIT_HISTOGRAMS) == 0) {
+      markNonEmpty(BIT_HISTOGRAMS);
+    }
     return histograms;
   }
 
@@ -523,65 +617,121 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
   }
 
   public Map<String, ByteString> getMonitoringData(ShortIdMap shortIds) {
-    ImmutableMap.Builder<String, ByteString> builder = ImmutableMap.builder();
-    counters.forEach(
-        (metricName, counterCell) -> {
-          if (counterCell.getDirty().beforeCommit()) {
-            String shortId = getShortId(metricName, this::counterToMonitoringMetadata, shortIds);
-            if (shortId != null) {
-              builder.put(shortId, encodeInt64Counter(counterCell.getCumulative()));
-            }
+    if (nonEmptyMask == 0) {
+      return ImmutableMap.of();
+    }
+    Map<String, ByteString> out = new java.util.HashMap<>();
+    populateMonitoringData(shortIds, out);
+    return ImmutableMap.copyOf(out);
+  }
+
+  public void populateMonitoringData(ShortIdMap shortIds, Map<String, ByteString> out) {
+    int mask = nonEmptyMask;
+    if (mask == 0) {
+      return;
+    }
+    if ((mask & BIT_COUNTERS) != 0) {
+      Object[] snap = counters.snapshot();
+      ShortIdCache cache = counterShortIdCache;
+      if (cache == null || cache.snap != snap || cache.shortIdMap != shortIds) {
+        cache = new ShortIdCache(snap, shortIds);
+        counterShortIdCache = cache;
+      }
+      @Nullable Object[] ids = cache.ids;
+      for (int i = 0, idx = 0; i < snap.length; i += 2, idx++) {
+        CounterCell counterCell = (CounterCell) snap[i + 1];
+        if (counterCell.getDirty().beforeCommit()) {
+          Object cached = ids[idx];
+          if (cached == null) {
+            String resolved =
+                getShortId((MetricName) snap[i], this::counterToMonitoringMetadata, shortIds);
+            cached = resolved != null ? resolved : NO_SHORT_ID;
+            ids[idx] = cached;
           }
-        });
-    distributions.forEach(
-        (metricName, distributionCell) -> {
-          if (distributionCell.getDirty().beforeCommit()) {
-            String shortId =
-                getShortId(metricName, this::distributionToMonitoringMetadata, shortIds);
-            if (shortId != null) {
-              builder.put(shortId, encodeInt64Distribution(distributionCell.getCumulative()));
-            }
+          if (cached != NO_SHORT_ID) {
+            out.put((String) cached, encodeInt64Counter(counterCell.getCumulative()));
           }
-        });
-    gauges.forEach(
-        (metricName, gaugeCell) -> {
-          if (gaugeCell.getDirty().beforeCommit()) {
-            String shortId = getShortId(metricName, this::gaugeToMonitoringMetadata, shortIds);
-            if (shortId != null) {
-              builder.put(shortId, encodeInt64Gauge(gaugeCell.getCumulative()));
-            }
+        }
+      }
+    }
+    if ((mask & BIT_DISTRIBUTIONS) != 0) {
+      Object[] snap = distributions.snapshot();
+      ShortIdCache cache = distributionShortIdCache;
+      if (cache == null || cache.snap != snap || cache.shortIdMap != shortIds) {
+        cache = new ShortIdCache(snap, shortIds);
+        distributionShortIdCache = cache;
+      }
+      @Nullable Object[] ids = cache.ids;
+      for (int i = 0, idx = 0; i < snap.length; i += 2, idx++) {
+        DistributionCell distributionCell = (DistributionCell) snap[i + 1];
+        if (distributionCell.getDirty().beforeCommit()) {
+          Object cached = ids[idx];
+          if (cached == null) {
+            String resolved =
+                getShortId((MetricName) snap[i], this::distributionToMonitoringMetadata, shortIds);
+            cached = resolved != null ? resolved : NO_SHORT_ID;
+            ids[idx] = cached;
           }
-        });
-    stringSets.forEach(
-        (metricName, stringSetCell) -> {
-          if (stringSetCell.getDirty().beforeCommit()) {
-            String shortId = getShortId(metricName, this::stringSetToMonitoringMetadata, shortIds);
-            if (shortId != null) {
-              builder.put(shortId, encodeStringSet(stringSetCell.getCumulative()));
-            }
+          if (cached != NO_SHORT_ID) {
+            out.put((String) cached, encodeInt64Distribution(distributionCell.getCumulative()));
           }
-        });
-    boundedTries.forEach(
-        (metricName, boundedTrieCell) -> {
-          if (boundedTrieCell.getDirty().beforeCommit()) {
-            String shortId =
-                getShortId(metricName, this::boundedTrieToMonitoringMetadata, shortIds);
-            if (shortId != null) {
-              builder.put(shortId, encodeBoundedTrie(boundedTrieCell.getCumulative()));
-            }
+        }
+      }
+    }
+    if ((mask & BIT_GAUGES) != 0) {
+      Object[] snap = gauges.snapshot();
+      for (int i = 0; i < snap.length; i += 2) {
+        GaugeCell gaugeCell = (GaugeCell) snap[i + 1];
+        if (gaugeCell.getDirty().beforeCommit()) {
+          String shortId =
+              getShortId((MetricName) snap[i], this::gaugeToMonitoringMetadata, shortIds);
+          if (shortId != null) {
+            out.put(shortId, encodeInt64Gauge(gaugeCell.getCumulative()));
           }
-        });
-    histograms.forEach(
-        (metricName, histogramCell) -> {
-          if (histogramCell.getDirty().beforeCommit()) {
-            String shortId =
-                getShortId(metricName.getKey(), this::histogramToMonitoringMetadata, shortIds);
-            if (shortId != null) {
-              builder.put(shortId, encodeInt64Histogram(histogramCell.getCumulative()));
-            }
+        }
+      }
+    }
+    if ((mask & BIT_STRING_SETS) != 0) {
+      Object[] snap = stringSets.snapshot();
+      for (int i = 0; i < snap.length; i += 2) {
+        StringSetCell stringSetCell = (StringSetCell) snap[i + 1];
+        if (stringSetCell.getDirty().beforeCommit()) {
+          String shortId =
+              getShortId((MetricName) snap[i], this::stringSetToMonitoringMetadata, shortIds);
+          if (shortId != null) {
+            out.put(shortId, encodeStringSet(stringSetCell.getCumulative()));
           }
-        });
-    return builder.build();
+        }
+      }
+    }
+    if ((mask & BIT_BOUNDED_TRIES) != 0) {
+      Object[] snap = boundedTries.snapshot();
+      for (int i = 0; i < snap.length; i += 2) {
+        BoundedTrieCell boundedTrieCell = (BoundedTrieCell) snap[i + 1];
+        if (boundedTrieCell.getDirty().beforeCommit()) {
+          String shortId =
+              getShortId((MetricName) snap[i], this::boundedTrieToMonitoringMetadata, shortIds);
+          if (shortId != null) {
+            out.put(shortId, encodeBoundedTrie(boundedTrieCell.getCumulative()));
+          }
+        }
+      }
+    }
+    if ((mask & BIT_HISTOGRAMS) != 0 && !histograms.isEmpty()) {
+      Object[] snap = histograms.snapshot();
+      for (int i = 0; i < snap.length; i += 2) {
+        HistogramCell histogramCell = (HistogramCell) snap[i + 1];
+        if (histogramCell.getDirty().beforeCommit()) {
+          @SuppressWarnings("unchecked")
+          KV<MetricName, HistogramData.BucketType> key =
+              (KV<MetricName, HistogramData.BucketType>) snap[i];
+          String shortId = getShortId(key.getKey(), this::histogramToMonitoringMetadata, shortIds);
+          if (shortId != null) {
+            out.put(shortId, encodeInt64Histogram(histogramCell.getCumulative()));
+          }
+        }
+      }
+    }
   }
 
   private String getShortId(
@@ -612,15 +762,28 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
    * committed.
    */
   public void commitUpdates() {
-    counters.forEachValue(counter -> counter.getDirty().afterCommit());
-    distributions.forEachValue(distribution -> distribution.getDirty().afterCommit());
-    gauges.forEachValue(gauge -> gauge.getDirty().afterCommit());
-    stringSets.forEachValue(sSets -> sSets.getDirty().afterCommit());
-    boundedTries.forEachValue(bTrie -> bTrie.getDirty().afterCommit());
-    histograms.forEachValue(
-        histogram -> {
-          histogram.getDirty().afterCommit();
-        });
+    int mask = nonEmptyMask;
+    if (mask == 0) {
+      return;
+    }
+    if ((mask & BIT_COUNTERS) != 0) {
+      counters.forEachValue(counter -> counter.getDirty().afterCommit());
+    }
+    if ((mask & BIT_DISTRIBUTIONS) != 0) {
+      distributions.forEachValue(distribution -> distribution.getDirty().afterCommit());
+    }
+    if ((mask & BIT_GAUGES) != 0) {
+      gauges.forEachValue(gauge -> gauge.getDirty().afterCommit());
+    }
+    if ((mask & BIT_STRING_SETS) != 0) {
+      stringSets.forEachValue(sSets -> sSets.getDirty().afterCommit());
+    }
+    if ((mask & BIT_BOUNDED_TRIES) != 0) {
+      boundedTries.forEachValue(bTrie -> bTrie.getDirty().afterCommit());
+    }
+    if ((mask & BIT_HISTOGRAMS) != 0) {
+      histograms.forEachValue(histogram -> histogram.getDirty().afterCommit());
+    }
   }
 
   private <UpdateT, CellT extends MetricCell<UpdateT>>
@@ -662,12 +825,31 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
 
   /** Update values of this {@link MetricsContainerImpl} by merging the value of another cell. */
   public void update(MetricsContainerImpl other) {
-    updateCounters(counters, other.counters);
-    updateDistributions(distributions, other.distributions);
-    updateGauges(gauges, other.gauges);
-    updateHistograms(histograms, other.histograms);
-    updateStringSets(stringSets, other.stringSets);
-    updateBoundedTrie(boundedTries, other.boundedTries);
+    int otherMask = other.nonEmptyMask;
+    if (otherMask == 0) {
+      return;
+    }
+    if ((otherMask & BIT_COUNTERS) != 0) {
+      updateCounters(counters, other.counters);
+    }
+    if ((otherMask & BIT_DISTRIBUTIONS) != 0) {
+      updateDistributions(distributions, other.distributions);
+    }
+    if ((otherMask & BIT_GAUGES) != 0) {
+      updateGauges(gauges, other.gauges);
+    }
+    if ((otherMask & BIT_HISTOGRAMS) != 0) {
+      updateHistograms(histograms, other.histograms);
+    }
+    if ((otherMask & BIT_STRING_SETS) != 0) {
+      updateStringSets(stringSets, other.stringSets);
+    }
+    if ((otherMask & BIT_BOUNDED_TRIES) != 0) {
+      updateBoundedTrie(boundedTries, other.boundedTries);
+    }
+    if ((nonEmptyMask & otherMask) != otherMask) {
+      markNonEmpty(otherMask);
+    }
   }
 
   private void updateForSumInt64Type(MonitoringInfo monitoringInfo) {
@@ -907,20 +1089,20 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
     }
     MetricsContainerImpl deltaContainer = new MetricsContainerImpl(curr.stepName);
     for (Map.Entry<MetricName, CounterCell> cell : curr.counters.entries()) {
-      Long prevValue = prev.counters.get(cell.getKey()).getCumulative();
+      Long prevValue = prev.getCounter(cell.getKey()).getCumulative();
       Long currValue = cell.getValue().getCumulative();
-      deltaContainer.counters.get(cell.getKey()).inc(currValue - prevValue);
+      deltaContainer.getCounter(cell.getKey()).inc(currValue - prevValue);
     }
     for (Map.Entry<MetricName, GaugeCell> cell : curr.gauges.entries()) {
       // Simply take the most recent value for gauge, no need to count deltas.
-      deltaContainer.gauges.get(cell.getKey()).update(cell.getValue().getCumulative());
+      deltaContainer.getGauge(cell.getKey()).update(cell.getValue().getCumulative());
     }
     for (Map.Entry<KV<MetricName, HistogramData.BucketType>, HistogramCell> cell :
         curr.histograms.entries()) {
       HistogramData.BucketType bt = cell.getKey().getValue();
-      HistogramData prevValue = prev.histograms.get(cell.getKey()).getCumulative();
+      HistogramData prevValue = prev.getHistogram(cell.getKey().getKey(), bt).getCumulative();
       HistogramData currValue = cell.getValue().getCumulative();
-      HistogramCell deltaValueCell = deltaContainer.histograms.get(cell.getKey());
+      HistogramCell deltaValueCell = deltaContainer.getHistogram(cell.getKey().getKey(), bt);
       deltaValueCell.incBottomBucketCount(
           currValue.getBottomBucketCount() - prevValue.getBottomBucketCount());
       for (int i = 0; i < bt.getNumBuckets(); i++) {
@@ -933,11 +1115,11 @@ public class MetricsContainerImpl implements Serializable, MetricsContainer {
 
     for (Map.Entry<MetricName, StringSetCell> cell : curr.stringSets.entries()) {
       // Simply take the most recent value for stringSets, no need to count deltas.
-      deltaContainer.stringSets.get(cell.getKey()).update(cell.getValue().getCumulative());
+      deltaContainer.getStringSet(cell.getKey()).update(cell.getValue().getCumulative());
     }
     for (Map.Entry<MetricName, BoundedTrieCell> cell : curr.boundedTries.entries()) {
       // Simply take the most recent value for boundedTries, no need to count deltas.
-      deltaContainer.boundedTries.get(cell.getKey()).update(cell.getValue().getCumulative());
+      deltaContainer.getBoundedTrie(cell.getKey()).update(cell.getValue().getCumulative());
     }
     return deltaContainer;
   }

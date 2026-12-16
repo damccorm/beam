@@ -22,6 +22,7 @@ import static com.google.common.base.Preconditions.checkState;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -192,41 +193,31 @@ public class DataStreams {
      */
     public WeightedList<T> decodeFromChunkBoundaryToChunkBoundary() {
       ByteString byteString = inputByteStrings.next();
-      inbound.currentStream = byteString.newInput();
-      inbound.position = 0;
+      inbound.loadByteString(byteString);
 
-      try {
-        InputStream previousStream = inbound.currentStream;
-        List<T> rvals = new ArrayList<>();
-        while (previousStream == inbound.currentStream && inbound.currentStream.available() != 0) {
-          T next = next();
-          rvals.add(next);
-        }
-        // We don't support seeking backwards so release the memory of the last
-        // page if it is completed.
-        if (inbound.currentStream.available() == 0) {
-          inbound.position = 0;
-          inbound.currentStream = EMPTY_STREAM;
-        }
-
-        // Uses the size of the ByteString as an approximation for the heap size occupied by the
-        // page, considering an overhead of {@link BYTES_LIST_ELEMENT_OVERHEAD} for each element.
-        long elementOverhead = rvals.size() * BYTES_LIST_ELEMENT_OVERHEAD;
-        long totalWeight = byteString.size() + elementOverhead;
-
-        return WeightedList.of(rvals, totalWeight);
-      } catch (IOException e) {
-        throw new IllegalStateException(e);
+      int previousChunkId = inbound.chunkId;
+      List<T> rvals = new ArrayList<>();
+      while (previousChunkId == inbound.chunkId && inbound.remaining != 0) {
+        T next = next();
+        rvals.add(next);
       }
+      // We don't support seeking backwards so release the memory of the last
+      // page if it is completed.
+      if (inbound.remaining == 0) {
+        inbound.clearCurrent();
+      }
+
+      // Uses the size of the ByteString as an approximation for the heap size occupied by the
+      // page, considering an overhead of {@link BYTES_LIST_ELEMENT_OVERHEAD} for each element.
+      long elementOverhead = rvals.size() * BYTES_LIST_ELEMENT_OVERHEAD;
+      long totalWeight = byteString.size() + elementOverhead;
+
+      return WeightedList.of(rvals, totalWeight);
     }
 
     @Override
     public boolean isReady() {
-      try {
-        return inbound.isReady();
-      } catch (IOException e) {
-        throw new IllegalStateException(e);
-      }
+      return inbound.isReady();
     }
 
     @Override
@@ -238,11 +229,7 @@ public class DataStreams {
 
     @Override
     public boolean hasNext() {
-      try {
-        return !inbound.isEof();
-      } catch (IOException e) {
-        throw new IllegalStateException(e);
-      }
+      return !inbound.isEof();
     }
 
     @Override
@@ -253,10 +240,10 @@ public class DataStreams {
 
       try {
         long previousPosition = inbound.position;
-        InputStream previousStream = inbound.currentStream;
+        int previousChunkId = inbound.chunkId;
         T next = coder.decode(inbound);
         // Skip one byte if decoding the value consumed 0 bytes.
-        if (previousPosition == inbound.position && previousStream == inbound.currentStream) {
+        if (previousPosition == inbound.position && previousChunkId == inbound.chunkId) {
           checkState(inbound.read() != -1, "Unexpected EOF reached");
         }
         return next;
@@ -270,89 +257,148 @@ public class DataStreams {
       throw new UnsupportedOperationException();
     }
 
-    private static final InputStream EMPTY_STREAM = ByteString.EMPTY.newInput();
+    private static final ByteBuffer EMPTY_BUFFER = ByteBuffer.allocate(0);
 
     /**
-     * An input stream which concatenates multiple {@link ByteString}s. Lazily accesses the {@link
-     * Iterator} on first access of this input stream.
+     * An unsynchronized input stream which concatenates multiple {@link ByteString}s directly over
+     * their read-only {@link ByteBuffer} views, avoiding {@code ByteArrayInputStream} monitor
+     * overhead on per-byte reads. Lazily accesses the {@link Iterator} on first access.
      *
      * <p>Closing this input stream has no effect.
      */
     private class Inbound extends InputStream {
-      private int position; // Position within the current input stream.
-      private InputStream currentStream;
+      private int chunkId;
+      private int position; // Position within the current ByteString.
+      private int remaining; // Bytes remaining in the current ByteString.
+      private ByteBuffer currentBuffer;
+      private List<ByteBuffer> remainingBuffers;
+      private int nextBufferIndex;
 
       public Inbound() {
-        this.currentStream = EMPTY_STREAM;
+        this.currentBuffer = EMPTY_BUFFER;
       }
 
-      public boolean isReady() throws IOException {
-        // Note that ByteString#newInput is guaranteed to return the length of the entire ByteString
-        // minus the number of bytes that have been read so far and can be reliably used to tell
-        // us whether we are at the end of the stream.
-        while (currentStream.available() == 0) {
+      void loadByteString(ByteString byteString) {
+        chunkId++;
+        position = 0;
+        int size = byteString.size();
+        remaining = size;
+        if (size == 0) {
+          currentBuffer = EMPTY_BUFFER;
+          remainingBuffers = null;
+          nextBufferIndex = 0;
+          return;
+        }
+        List<ByteBuffer> bufs = byteString.asReadOnlyByteBufferList();
+        if (bufs.size() == 1) {
+          currentBuffer = bufs.get(0);
+          remainingBuffers = null;
+          nextBufferIndex = 0;
+        } else {
+          remainingBuffers = bufs;
+          nextBufferIndex = 0;
+          advanceNonEmptyBuffer();
+        }
+      }
+
+      void clearCurrent() {
+        position = 0;
+        remaining = 0;
+        currentBuffer = EMPTY_BUFFER;
+        remainingBuffers = null;
+        nextBufferIndex = 0;
+      }
+
+      private void advanceNonEmptyBuffer() {
+        List<ByteBuffer> bufs = this.remainingBuffers;
+        if (bufs != null) {
+          int size = bufs.size();
+          while (nextBufferIndex < size) {
+            ByteBuffer candidate = bufs.get(nextBufferIndex++);
+            if (candidate.hasRemaining()) {
+              currentBuffer = candidate;
+              return;
+            }
+          }
+        }
+        currentBuffer = EMPTY_BUFFER;
+      }
+
+      @Override
+      public int available() {
+        return remaining;
+      }
+
+      public boolean isReady() {
+        while (remaining == 0) {
           if (!inputByteStrings.isReady()) {
             return false;
           }
           if (!inputByteStrings.hasNext()) {
             return true;
           }
-          currentStream = inputByteStrings.next().newInput();
-          position = 0;
+          loadByteString(inputByteStrings.next());
         }
         return true;
       }
 
-      public boolean isEof() throws IOException {
-        // Note that ByteString#newInput is guaranteed to return the length of the entire ByteString
-        // minus the number of bytes that have been read so far and can be reliably used to tell
-        // us whether we are at the end of the stream.
-        while (currentStream.available() == 0) {
+      public boolean isEof() {
+        while (remaining == 0) {
           if (!inputByteStrings.hasNext()) {
             return true;
           }
-          currentStream = inputByteStrings.next().newInput();
-          position = 0;
+          loadByteString(inputByteStrings.next());
         }
         return false;
       }
 
       @Override
-      public int read() throws IOException {
-        int read;
-        // Move on to the next stream if this stream is done
-        while ((read = currentStream.read()) == -1) {
+      public int read() {
+        while (remaining == 0) {
           if (!inputByteStrings.hasNext()) {
             return -1;
           }
-          currentStream = inputByteStrings.next().newInput();
-          position = 0;
+          loadByteString(inputByteStrings.next());
         }
-        position += 1;
-        return read;
+        if (!currentBuffer.hasRemaining()) {
+          advanceNonEmptyBuffer();
+        }
+        remaining--;
+        position++;
+        return currentBuffer.get() & 0xFF;
       }
 
       @Override
-      public int read(byte[] b, int off, int len) throws IOException {
+      public int read(byte[] b, int off, int len) {
+        if (b == null) {
+          throw new NullPointerException();
+        }
+        if (off < 0 || len < 0 || len > b.length - off) {
+          throw new IndexOutOfBoundsException();
+        }
+        if (len == 0) {
+          return 0;
+        }
         int remainingLen = len;
+        int bytesRead = 0;
         while (remainingLen > 0) {
-          int read;
-          // Move on to the next stream if this stream is done. Note that ByteString.newInput
-          // guarantees that read will consume the entire ByteString if the passed in length is
-          // greater than or equal to the remaining amount.
-          while ((read = currentStream.read(b, off + len - remainingLen, remainingLen)) == -1) {
+          while (remaining == 0) {
             if (!inputByteStrings.hasNext()) {
-              int bytesRead = len - remainingLen;
-              position += bytesRead;
               return bytesRead > 0 ? bytesRead : -1;
             }
-            currentStream = inputByteStrings.next().newInput();
-            position = 0;
+            loadByteString(inputByteStrings.next());
           }
-          remainingLen -= read;
+          if (!currentBuffer.hasRemaining()) {
+            advanceNonEmptyBuffer();
+          }
+          int toCopy = Math.min(remainingLen, currentBuffer.remaining());
+          currentBuffer.get(b, off + bytesRead, toCopy);
+          remaining -= toCopy;
+          position += toCopy;
+          bytesRead += toCopy;
+          remainingLen -= toCopy;
         }
-        position += len;
-        return len;
+        return bytesRead;
       }
     }
   }

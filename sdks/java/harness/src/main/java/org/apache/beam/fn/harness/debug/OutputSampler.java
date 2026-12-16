@@ -62,7 +62,7 @@ public class OutputSampler<T> {
   private int resampleIndex = 0;
 
   // If true, only takes samples when exceptions in UDFs occur.
-  private final Boolean onlySampleExceptions;
+  private final boolean onlySampleExceptions;
 
   @Nullable private final Coder<T> valueCoder;
 
@@ -99,6 +99,25 @@ public class OutputSampler<T> {
    * @param element the element to sample.
    */
   public ElementSample<T> sample(WindowedValue<T> element) {
+    ElementSample<T> elementSample = trySample(element);
+    if (elementSample != null) {
+      return elementSample;
+    }
+    return new ElementSample<>(ThreadLocalRandom.current().nextInt(), element);
+  }
+
+  /**
+   * Like {@link #sample}, but returns {@code null} when the element is not retained in the sample
+   * buffer so hot-path callers avoid allocating an {@link ElementSample} and pulling from {@link
+   * ThreadLocalRandom} (and skip touching {@link #numSamples} entirely when {@link
+   * #onlySampleExceptions} is {@code true}). Callers that later observe an exception should invoke
+   * {@link #exception(ElementSample, WindowedValue, Exception, String, String)} so the {@link
+   * ElementSample} is materialized lazily on the failure path.
+   */
+  public @Nullable ElementSample<T> trySample(WindowedValue<T> element) {
+    if (onlySampleExceptions) {
+      return null;
+    }
     // Only sample the first 10 elements then after every `sampleEveryN`th element.
     long samples = numSamples.get() + 1;
 
@@ -107,12 +126,12 @@ public class OutputSampler<T> {
     // because this is a debugging feature and doesn't need strict atomics.
     numSamples.lazySet(samples);
 
-    ElementSample<T> elementSample =
-        new ElementSample<>(ThreadLocalRandom.current().nextInt(), element);
-    if (onlySampleExceptions || (samples > 10 && samples % sampleEveryN != 0)) {
-      return elementSample;
+    if (samples > 10 && samples % sampleEveryN != 0) {
+      return null;
     }
 
+    ElementSample<T> elementSample =
+        new ElementSample<>(ThreadLocalRandom.current().nextInt(), element);
     synchronized (this) {
       // Fill buffer until maxElements.
       if (buffer.size() < maxElements) {
@@ -151,6 +170,27 @@ public class OutputSampler<T> {
             return elementSample;
           });
     }
+  }
+
+  /**
+   * Like {@link #exception(ElementSample, Exception, String, String)}, lazily creating an {@link
+   * ElementSample} for {@code element} when {@code elementSample} is {@code null} (i.e. {@link
+   * #trySample} did not retain the element in the main sample buffer).
+   */
+  public void exception(
+      @Nullable ElementSample<T> elementSample,
+      WindowedValue<T> element,
+      Exception e,
+      String ptransformId,
+      String processBundleId) {
+    if (processBundleId == null) {
+      return;
+    }
+    ElementSample<T> sample =
+        elementSample != null
+            ? elementSample
+            : new ElementSample<>(ThreadLocalRandom.current().nextInt(), element);
+    exception(sample, e, ptransformId, processBundleId);
   }
 
   /**

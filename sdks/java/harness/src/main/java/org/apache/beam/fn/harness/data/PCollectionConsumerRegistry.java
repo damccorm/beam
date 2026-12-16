@@ -283,13 +283,14 @@ public class PCollectionConsumerRegistry {
       ExecutionStateTracker executionStateTracker,
       String ptransformId,
       @Nullable OutputSampler<T> outputSampler,
-      @Nullable ElementSample<T> elementSample)
+      @Nullable ElementSample<T> elementSample,
+      WindowedValue<T> input)
       throws Exception {
     if (!WorkCancelledException.isWorkCancelledException(e)) {
       ExecutionStateSampler.ExecutionStateTrackerStatus status = executionStateTracker.getStatus();
       String processBundleId = status == null ? null : status.getProcessBundleId();
       if (outputSampler != null) {
-        outputSampler.exception(elementSample, e, ptransformId, processBundleId);
+        outputSampler.exception(elementSample, input, e, ptransformId, processBundleId);
       }
 
       if (executionState.error()) {
@@ -371,7 +372,7 @@ public class PCollectionConsumerRegistry {
 
       ElementSample<T> elementSample = null;
       if (outputSampler != null) {
-        elementSample = outputSampler.sample(input);
+        elementSample = outputSampler.trySample(input);
       }
 
       // Use the ExecutionStateTracker and enter an appropriate state to track the
@@ -382,7 +383,13 @@ public class PCollectionConsumerRegistry {
       } catch (Exception e) {
         this.sampledByteSizeDistribution.discardPendingLazyUpdate();
         logAndRethrow(
-            e, executionState, executionStateTracker, ptransformId, outputSampler, elementSample);
+            e,
+            executionState,
+            executionStateTracker,
+            ptransformId,
+            outputSampler,
+            elementSample,
+            input);
       }
       this.sampledByteSizeDistribution.finishLazyUpdate();
     }
@@ -455,7 +462,7 @@ public class PCollectionConsumerRegistry {
 
       ElementSample<T> elementSample = null;
       if (outputSampler != null) {
-        elementSample = outputSampler.sample(input);
+        elementSample = outputSampler.trySample(input);
       }
 
       // Use the ExecutionStateTracker and enter an appropriate state to track the
@@ -475,7 +482,8 @@ public class PCollectionConsumerRegistry {
               consumerAndMetadata.getExecutionStateTracker(),
               consumerAndMetadata.getPTransformId(),
               outputSampler,
-              elementSample);
+              elementSample,
+              input);
         }
       }
       this.sampledByteSizeDistribution.finishLazyUpdate();

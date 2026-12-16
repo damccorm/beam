@@ -1252,6 +1252,62 @@ public class FnApiStateAccessorTest {
     return builder.build();
   }
 
+  @Test
+  public void testLastUserStateCacheHandlesOverflowKindsAndKeyWindowChanges() {
+    FakeBeamFnStateClient client = new FakeBeamFnStateClient(Collections.emptyMap());
+    AtomicReference<String> key = new AtomicReference<>("k1");
+    AtomicReference<BoundedWindow> window = new AtomicReference<>(GlobalWindow.INSTANCE);
+    FnApiStateAccessor<String> accessor =
+        createAccessor(
+            StringUtf8Coder.of(),
+            GlobalWindow.Coder.INSTANCE,
+            client,
+            new AtomicReference<>("bundle-l1"),
+            new AtomicReference<>(Collections.emptyList()),
+            Caches.noop(),
+            Caches.noop(),
+            Collections.emptyMap(),
+            key,
+            window);
+
+    // Populate > 8 state IDs on the same (key, window) to exercise L1 overflow to L2 map.
+    StateSpec<ValueState<String>> valSpec = StateSpecs.value(StringUtf8Coder.of());
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    ValueState<String>[] states = new ValueState[10];
+    for (int i = 0; i < states.length; i++) {
+      states[i] = accessor.bindValue("v" + i, valSpec, StringUtf8Coder.of());
+      states[i].write("val-" + i);
+    }
+    // Re-binding returns the exact same State instances for both L1-resident and overflowed IDs.
+    for (int i = 0; i < states.length; i++) {
+      assertSame(states[i], accessor.bindValue("v" + i, valSpec, StringUtf8Coder.of()));
+    }
+
+    // Distinct StateKey kind sharing an ID must not alias the BAG_USER_STATE entry in L1.
+    StateSpec<MapState<String, String>> mapSpec =
+        StateSpecs.map(StringUtf8Coder.of(), StringUtf8Coder.of());
+    MapState<String, String> mapState =
+        accessor.bindMap("v0", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of());
+    assertNotSame(states[0], mapState);
+    assertSame(
+        mapState, accessor.bindMap("v0", mapSpec, StringUtf8Coder.of(), StringUtf8Coder.of()));
+    assertSame(states[0], accessor.bindValue("v0", valSpec, StringUtf8Coder.of()));
+
+    // Switching key invalidates L1 and returns distinct state; switching back hits L2.
+    key.set("k2");
+    ValueState<String> k2v0 = accessor.bindValue("v0", valSpec, StringUtf8Coder.of());
+    assertNotSame(states[0], k2v0);
+    assertNull(k2v0.read());
+    key.set("k1");
+    assertSame(states[0], accessor.bindValue("v0", valSpec, StringUtf8Coder.of()));
+
+    // finalizeState clears both L1 and L2 so the next bundle gets fresh State instances.
+    accessor.finalizeState();
+    ValueState<String> fresh = accessor.bindValue("v0", valSpec, StringUtf8Coder.of());
+    assertNotSame(states[0], fresh);
+    assertEquals("val-0", fresh.read());
+  }
+
   private ByteString encodedCurrentKey() throws IOException {
     return encode(StringUtf8Coder.of(), CURRENT_KEY);
   }

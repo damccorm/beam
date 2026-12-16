@@ -83,22 +83,22 @@ public interface BundleProgressReporter {
 
     @Override
     public void updateIntermediateMonitoringData(Map<String, ByteString> monitoringData) {
-      for (BundleProgressReporter reporter : reporters) {
-        reporter.updateIntermediateMonitoringData(monitoringData);
+      for (int i = 0, n = reporters.size(); i < n; i++) {
+        reporters.get(i).updateIntermediateMonitoringData(monitoringData);
       }
     }
 
     @Override
     public void updateFinalMonitoringData(Map<String, ByteString> monitoringData) {
-      for (BundleProgressReporter reporter : reporters) {
-        reporter.updateFinalMonitoringData(monitoringData);
+      for (int i = 0, n = reporters.size(); i < n; i++) {
+        reporters.get(i).updateFinalMonitoringData(monitoringData);
       }
     }
 
     @Override
     public void reset() {
-      for (BundleProgressReporter reporter : reporters) {
-        reporter.reset();
+      for (int i = 0, n = reporters.size(); i < n; i++) {
+        reporters.get(i).reset();
       }
     }
   }

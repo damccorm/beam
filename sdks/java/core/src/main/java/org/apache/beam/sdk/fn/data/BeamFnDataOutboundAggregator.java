@@ -24,6 +24,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ThreadFactoryBuilder;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -82,6 +83,10 @@ public class BeamFnDataOutboundAggregator {
   private @Nullable String instructionId = null;
   @VisibleForTesting final Map<String, Receiver<?>> outputDataReceivers = new HashMap<>();
   @VisibleForTesting final Map<TimerEndpoint, Receiver<?>> outputTimersReceivers = new HashMap<>();
+  private final ArrayList<String> dataTransformIds = new ArrayList<>();
+  private final ArrayList<Receiver<?>> dataReceivers = new ArrayList<>();
+  private final ArrayList<TimerEndpoint> timerEndpoints = new ArrayList<>();
+  private final ArrayList<Receiver<?>> timerReceivers = new ArrayList<>();
   @Nullable private StreamObserver<Elements> outboundObserver;
   @Nullable @VisibleForTesting ScheduledFuture<?> flushFuture;
   private long bytesWrittenSinceFlush = 0;
@@ -151,8 +156,10 @@ public class BeamFnDataOutboundAggregator {
           "Outbound data endpoint already registered for " + pTransformId);
     }
     Receiver<T> receiver = new Receiver<>(coder);
+    outputDataReceivers.put(pTransformId, receiver);
+    dataTransformIds.add(pTransformId);
+    dataReceivers.add(receiver);
     if (timeLimit > 0) {
-      outputDataReceivers.put(pTransformId, receiver);
       return data -> {
         checkFlushThreadException();
         synchronized (flushLock) {
@@ -160,7 +167,6 @@ public class BeamFnDataOutboundAggregator {
         }
       };
     }
-    outputDataReceivers.put(pTransformId, receiver);
     return receiver;
   }
 
@@ -176,8 +182,10 @@ public class BeamFnDataOutboundAggregator {
           "Outbound timers endpoint already registered for " + timerKey);
     }
     Receiver<T> receiver = new Receiver<>(coder);
+    outputTimersReceivers.put(timerKey, receiver);
+    timerEndpoints.add(timerKey);
+    timerReceivers.add(receiver);
     if (timeLimit > 0) {
-      outputTimersReceivers.put(timerKey, receiver);
       return timers -> {
         checkFlushThreadException();
         synchronized (flushLock) {
@@ -185,7 +193,6 @@ public class BeamFnDataOutboundAggregator {
         }
       };
     }
-    outputTimersReceivers.put(timerKey, receiver);
     return receiver;
   }
 
@@ -223,29 +230,32 @@ public class BeamFnDataOutboundAggregator {
     } else {
       bufferedElements = convertBufferForTransmission();
     }
-    LOG.debug(
-        "Closing streams for instruction {} and outbound data {} and timers {}.",
-        instructionId,
-        outputDataReceivers,
-        outputTimersReceivers);
-    for (Map.Entry<String, Receiver<?>> entry : outputDataReceivers.entrySet()) {
-      String pTransformId = entry.getKey();
-      bufferedElements
-          .addDataBuilder()
-          .setInstructionId(instructionId)
-          .setTransformId(pTransformId)
-          .setIsLast(true);
-      entry.getValue().resetStats();
+    if (LOG.isDebugEnabled()) {
+      LOG.debug(
+          "Closing streams for instruction {} and outbound data {} and timers {}.",
+          instructionId,
+          outputDataReceivers,
+          outputTimersReceivers);
     }
-    for (Map.Entry<TimerEndpoint, Receiver<?>> entry : outputTimersReceivers.entrySet()) {
-      TimerEndpoint timerKey = entry.getKey();
-      bufferedElements
-          .addTimersBuilder()
-          .setInstructionId(instructionId)
-          .setTransformId(timerKey.pTransformId)
-          .setTimerFamilyId(timerKey.timerFamilyId)
-          .setIsLast(true);
-      entry.getValue().resetStats();
+    for (int i = 0, n = dataReceivers.size(); i < n; i++) {
+      bufferedElements.addData(
+          Elements.Data.newBuilder()
+              .setInstructionId(instructionId)
+              .setTransformId(dataTransformIds.get(i))
+              .setIsLast(true)
+              .build());
+      dataReceivers.get(i).resetStats();
+    }
+    for (int i = 0, n = timerReceivers.size(); i < n; i++) {
+      TimerEndpoint timerKey = timerEndpoints.get(i);
+      bufferedElements.addTimers(
+          Elements.Timers.newBuilder()
+              .setInstructionId(instructionId)
+              .setTransformId(timerKey.pTransformId)
+              .setTimerFamilyId(timerKey.timerFamilyId)
+              .setIsLast(true)
+              .build());
+      timerReceivers.get(i).resetStats();
     }
     // This is the end of the bundle so we reset state to prepare for future bundles.
     if (collectElementsIfNoFlushes && !hasFlushedForBundle) {
@@ -295,28 +305,33 @@ public class BeamFnDataOutboundAggregator {
         checkNotNull(
             this.instructionId,
             "This method should only be called between prepareForInstruction and finishInstruction");
-    for (Map.Entry<String, Receiver<?>> entry : outputDataReceivers.entrySet()) {
-      if (!entry.getValue().hasBufferedOutput()) {
+    for (int i = 0, n = dataReceivers.size(); i < n; i++) {
+      Receiver<?> receiver = dataReceivers.get(i);
+      if (!receiver.hasBufferedOutput()) {
         continue;
       }
-      ByteString bytes = entry.getValue().toByteStringAndResetBuffer();
-      bufferedElements
-          .addDataBuilder()
-          .setInstructionId(instructionId)
-          .setTransformId(entry.getKey())
-          .setData(bytes);
+      ByteString bytes = receiver.toByteStringAndResetBuffer();
+      bufferedElements.addData(
+          Elements.Data.newBuilder()
+              .setInstructionId(instructionId)
+              .setTransformId(dataTransformIds.get(i))
+              .setData(bytes)
+              .build());
     }
-    for (Map.Entry<TimerEndpoint, Receiver<?>> entry : outputTimersReceivers.entrySet()) {
-      if (!entry.getValue().hasBufferedOutput()) {
+    for (int i = 0, n = timerReceivers.size(); i < n; i++) {
+      Receiver<?> receiver = timerReceivers.get(i);
+      if (!receiver.hasBufferedOutput()) {
         continue;
       }
-      ByteString bytes = entry.getValue().toByteStringAndResetBuffer();
-      bufferedElements
-          .addTimersBuilder()
-          .setInstructionId(instructionId)
-          .setTransformId(entry.getKey().pTransformId)
-          .setTimerFamilyId(entry.getKey().timerFamilyId)
-          .setTimers(bytes);
+      ByteString bytes = receiver.toByteStringAndResetBuffer();
+      TimerEndpoint timerKey = timerEndpoints.get(i);
+      bufferedElements.addTimers(
+          Elements.Timers.newBuilder()
+              .setInstructionId(instructionId)
+              .setTransformId(timerKey.pTransformId)
+              .setTimerFamilyId(timerKey.timerFamilyId)
+              .setTimers(bytes)
+              .build());
     }
     return bufferedElements;
   }

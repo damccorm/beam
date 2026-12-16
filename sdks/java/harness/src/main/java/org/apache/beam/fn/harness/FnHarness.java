@@ -136,8 +136,24 @@ public class FnHarness {
   }
 
   public static void main(String[] args) throws Exception {
+    // Disable Netty's sampled ByteBuf leak-detector stack traces (SIMPLE captures Throwable stack
+    // traces on 1/128 allocations, ~1% CPU on high-rate streaming harnesses) unless overridden.
+    disableNettyLeakDetectionIfUnset(
+        "org.apache.beam.vendor.grpc.v1p69p0.io.netty.leakDetection.level",
+        "org.apache.beam.vendor.grpc.v1p69p0.io.netty.leakDetectionLevel");
+    disableNettyLeakDetectionIfUnset(
+        "io.grpc.netty.shaded.io.netty.leakDetection.level",
+        "io.grpc.netty.shaded.io.netty.leakDetectionLevel");
+    disableNettyLeakDetectionIfUnset(
+        "io.netty.leakDetection.level", "io.netty.leakDetectionLevel");
     Function<String, @Nullable String> environmentVarGetter = System::getenv;
     main(environmentVarGetter);
+  }
+
+  private static void disableNettyLeakDetectionIfUnset(String prop, String legacyProp) {
+    if (System.getProperty(prop) == null && System.getProperty(legacyProp) == null) {
+      System.setProperty(prop, "DISABLED");
+    }
   }
 
   @VisibleForTesting

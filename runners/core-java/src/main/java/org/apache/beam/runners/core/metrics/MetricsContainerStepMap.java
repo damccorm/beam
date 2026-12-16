@@ -48,8 +48,13 @@ import org.checkerframework.checker.nullness.qual.Nullable;
  */
 public class MetricsContainerStepMap implements Serializable {
 
+  private static final MetricsContainerImpl[] EMPTY_CONTAINERS = new MetricsContainerImpl[0];
+
   private Map<String, MetricsContainerImpl> metricsContainers;
   private MetricsContainerImpl unboundContainer = new MetricsContainerImpl(null);
+  // Lazily rebuilt array snapshot of the append-only metricsContainers values, avoiding
+  // ConcurrentHashMap.forEach Traverser allocation and bucket scans on every bundle.
+  private transient volatile MetricsContainerImpl @Nullable [] containerSnapshot;
 
   public MetricsContainerStepMap() {
     this.metricsContainers = new ConcurrentHashMap<>();
@@ -67,8 +72,30 @@ public class MetricsContainerStepMap implements Serializable {
       // rely on an empty step name today.
       return getUnboundContainer();
     }
-    return metricsContainers.computeIfAbsent(
-        stepName, (String name) -> new MetricsContainerImpl(name));
+    MetricsContainerImpl existing = metricsContainers.get(stepName);
+    if (existing != null) {
+      return existing;
+    }
+    synchronized (this) {
+      MetricsContainerImpl created =
+          metricsContainers.computeIfAbsent(stepName, MetricsContainerImpl::new);
+      containerSnapshot = null;
+      return created;
+    }
+  }
+
+  private MetricsContainerImpl[] snapshot() {
+    MetricsContainerImpl[] snap = containerSnapshot;
+    if (snap == null) {
+      synchronized (this) {
+        snap = containerSnapshot;
+        if (snap == null) {
+          snap = metricsContainers.values().toArray(EMPTY_CONTAINERS);
+          containerSnapshot = snap;
+        }
+      }
+    }
+    return snap;
   }
 
   /**
@@ -92,7 +119,9 @@ public class MetricsContainerStepMap implements Serializable {
 
   /** Reset the metric containers. */
   public void reset() {
-    metricsContainers.forEach((key, value) -> value.reset());
+    for (MetricsContainerImpl container : snapshot()) {
+      container.reset();
+    }
     unboundContainer.reset();
   }
 
@@ -206,6 +235,14 @@ public class MetricsContainerStepMap implements Serializable {
     return builder.build();
   }
 
+  /** Populates cumulative MonitoringInfo data directly into {@code out} without intermediate maps. */
+  public void populateMonitoringData(ShortIdMap shortIds, Map<String, ByteString> out) {
+    for (MetricsContainerImpl container : snapshot()) {
+      container.populateMonitoringData(shortIds, out);
+    }
+    unboundContainer.populateMonitoringData(shortIds, out);
+  }
+
   @Override
   public String toString() {
     JobApi.MetricResults results =
@@ -220,7 +257,9 @@ public class MetricsContainerStepMap implements Serializable {
   }
 
   private void forEachMetricContainer(Consumer<MetricsContainerImpl> c) {
-    metricsContainers.forEach((key, value) -> c.accept(value));
+    for (MetricsContainerImpl container : snapshot()) {
+      c.accept(container);
+    }
     c.accept(unboundContainer);
   }
 

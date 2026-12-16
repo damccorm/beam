@@ -209,6 +209,10 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
             new SynchronousQueue<Runnable>() {
               @Override
               public boolean offer(Runnable r) {
+                // Fast non-timed handoff avoids System.nanoTime() when an idle worker is waiting.
+                if (super.offer(r)) {
+                  return true;
+                }
                 try {
                   // By blocking for a little we hope to delay thread creation if there are existing
                   // threads that will eventually return. We expect this timeout to be very rarely
@@ -368,8 +372,9 @@ public final class UnboundedScheduledExecutorService implements ScheduledExecuto
     if (command == null) {
       throw new NullPointerException();
     }
-    ScheduledFutureTask<Void> task = new ScheduledFutureTask<>(command, null, triggerTime(0));
-    threadPoolExecutor.execute(task);
+    // Dispatch directly without wrapping in ScheduledFutureTask (no Future is returned, so avoid
+    // System.nanoTime(), sequencer CAS, FutureTask, and RunnableAdapter allocation per task).
+    threadPoolExecutor.execute(command);
   }
 
   @Override

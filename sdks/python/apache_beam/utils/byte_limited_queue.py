@@ -51,6 +51,7 @@ class ByteLimitedQueue(object):
 
     self._byte_size = 0
     self._blocked_bytes = 0
+    self._waiting_readers = 0
     self._mutex = threading.Lock()
     self._not_empty = threading.Condition(self._mutex)
 
@@ -85,7 +86,8 @@ class ByteLimitedQueue(object):
       if not self._waiting_writers and self._can_fit(item_bytes):
         self._queue.append((item, item_bytes))
         self._byte_size += item_bytes
-        self._not_empty.notify()
+        if self._waiting_readers > 0:
+          self._not_empty.notify()
         return
 
       if not block:
@@ -115,7 +117,8 @@ class ByteLimitedQueue(object):
 
         self._queue.append((item, item_bytes))
         self._byte_size += item_bytes
-        self._not_empty.notify()
+        if self._waiting_readers > 0:
+          self._not_empty.notify()
       finally:
         self._blocked_bytes -= item_bytes
         if self._waiting_writers:
@@ -155,16 +158,21 @@ class ByteLimitedQueue(object):
       if not block:
         if not self._queue:
           raise queue.Empty
-      elif timeout is None:
-        while not self._queue:
-          self._not_empty.wait()
-      else:
-        endtime = time.monotonic() + timeout
-        while not self._queue:
-          remaining = endtime - time.monotonic()
-          if remaining <= 0.0:
-            raise queue.Empty
-          self._not_empty.wait(remaining)
+      elif not self._queue:
+        self._waiting_readers += 1
+        try:
+          if timeout is None:
+            while not self._queue:
+              self._not_empty.wait()
+          else:
+            endtime = time.monotonic() + timeout
+            while not self._queue:
+              remaining = endtime - time.monotonic()
+              if remaining <= 0.0:
+                raise queue.Empty
+              self._not_empty.wait(remaining)
+        finally:
+          self._waiting_readers -= 1
 
       item, item_bytes = self._queue.popleft()
       self._byte_size -= item_bytes

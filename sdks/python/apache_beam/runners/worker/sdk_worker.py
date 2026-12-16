@@ -49,6 +49,7 @@ import grpc
 from apache_beam.coders import coder_impl
 from apache_beam.metrics import monitoring_infos
 from apache_beam.metrics.execution import MetricsEnvironment
+from apache_beam.portability import common_urns
 from apache_beam.portability.api import beam_fn_api_pb2
 from apache_beam.portability.api import beam_fn_api_pb2_grpc
 from apache_beam.portability.api import metrics_pb2
@@ -109,6 +110,7 @@ class ShortIdCache(object):
     self._last_short_id = 0
     self._info_key_to_short_id = {}  # type: Dict[FrozenSet, str]
     self._short_id_to_info = {}  # type: Dict[str, metrics_pb2.MonitoringInfo]
+    self.metadata_requested = False
 
   def get_short_id(self, monitoring_info):
     # type: (metrics_pb2.MonitoringInfo) -> str
@@ -117,6 +119,9 @@ class ShortIdCache(object):
     not assigned already.
     """
     key = monitoring_infos.to_key(monitoring_info)
+    short_id = self._info_key_to_short_id.get(key)
+    if short_id is not None:
+      return short_id
     with self._lock:
       try:
         return self._info_key_to_short_id[key]
@@ -130,8 +135,8 @@ class ShortIdCache(object):
         payload_cleared.CopyFrom(monitoring_info)
         payload_cleared.ClearField('payload')
 
-        self._info_key_to_short_id[key] = shortId
         self._short_id_to_info[shortId] = payload_cleared
+        self._info_key_to_short_id[key] = shortId
         return shortId
 
   def get_infos(self, short_ids):
@@ -141,6 +146,7 @@ class ShortIdCache(object):
 
     Throws KeyError if an unassigned short ID is encountered.
     """
+    self.metadata_requested = True
     return {
         short_id: self._short_id_to_info[short_id]
         for short_id in short_ids
@@ -242,8 +248,10 @@ class SdkHarness(object):
     # progress once dataflow runner's excessive progress polling is removed.
     self._report_progress_executor = futures.ThreadPoolExecutor(max_workers=1)
     self._worker_thread_pool = thread_pool_executor.shared_unbounded_instance()
-    self._responses = queue.Queue(
-    )  # type: queue.Queue[Union[beam_fn_api_pb2.InstructionResponse, Sentinel]]
+    self._responses = queue.SimpleQueue(
+    )  # type: queue.SimpleQueue[Union[beam_fn_api_pb2.InstructionResponse, Sentinel]]
+    self._shared_worker = None  # type: Optional[SdkWorker]
+    self._debug_enabled = False
     _LOGGER.info('Initializing SDKHarness with unbounded number of workers.')
 
   def run(self):
@@ -263,11 +271,16 @@ class SdkHarness(object):
     self._alive = True
 
     try:
+      debug_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
+      self._debug_enabled = debug_enabled
       for work_request in self._control_stub.Control(get_responses()):
-        _LOGGER.debug('Got work %s', work_request.instruction_id)
+        if debug_enabled:
+          _LOGGER.debug('Got work %s', work_request.instruction_id)
         request_type = work_request.WhichOneof('request')
 
-        if request_type is None:
+        if request_type == 'process_bundle':
+          self._request_process_bundle(work_request)
+        elif request_type is None:
           raise RuntimeError(
               "Cannot interpret a request received over control channel. "
               "This is not expected. "
@@ -275,11 +288,11 @@ class SdkHarness(object):
               f"SDK version: {beam_version}, "
               f"instruction id: {work_request.instruction_id}, "
               f"raw request: {str(work_request.SerializeToString())}")
-
-        # Name spacing the request method with 'request_'. The called method
-        # will be like self.request_register(request)
-        getattr(self, SdkHarness.REQUEST_METHOD_PREFIX + request_type)(
-            work_request)
+        else:
+          # Name spacing the request method with 'request_'. The called method
+          # will be like self.request_register(request)
+          getattr(self, SdkHarness.REQUEST_METHOD_PREFIX + request_type)(
+              work_request)
     finally:
       self._alive = False
       if self.data_sampler:
@@ -385,16 +398,42 @@ class SdkHarness(object):
                     request.monitoring_infos.monitoring_info_id))),
         request)
 
+  def _execute_instruction(self, request):
+    # type: (beam_fn_api_pb2.InstructionRequest) -> None
+    inst_ids = statesampler._INSTRUCTION_IDS
+    inst_ids.instruction_id = request.instruction_id
+    try:
+      worker = self._shared_worker
+      if worker is None:
+        worker = self.create_worker()
+      response = worker.do_instruction(request)
+    except WorkCancelledException:
+      traceback_string = traceback.format_exc()
+      _LOGGER.info(
+          'Instruction %s cancelled by runner. Original traceback is\n%s\n',
+          request.instruction_id,
+          traceback_string)
+      response = beam_fn_api_pb2.InstructionResponse(
+          instruction_id=request.instruction_id, error=traceback_string)
+    except:  # pylint: disable=bare-except
+      traceback_string = traceback.format_exc()
+      print(traceback_string, file=sys.stderr)
+      _LOGGER.error(
+          'Error processing instruction %s. Original traceback is\n%s\n',
+          request.instruction_id,
+          traceback_string)
+      response = beam_fn_api_pb2.InstructionResponse(
+          instruction_id=request.instruction_id, error=traceback_string)
+    finally:
+      inst_ids.instruction_id = None
+    self._responses.put(response)
+
   def _request_execute(self, request):
     # type: (beam_fn_api_pb2.InstructionRequest) -> None
-    def task():
-      # type: () -> None
-      self._execute(
-          lambda: self.create_worker().do_instruction(request), request)
-
-    self._worker_thread_pool.submit(task)
-    _LOGGER.debug(
-        "Currently using %s threads." % len(self._worker_thread_pool._workers))
+    self._worker_thread_pool.execute(self._execute_instruction, request)
+    if self._debug_enabled:
+      _LOGGER.debug(
+          "Currently using %s threads.", len(self._worker_thread_pool._workers))
 
   def _request_sample_data(self, request):
     # type: (beam_fn_api_pb2.InstructionRequest) -> None
@@ -412,8 +451,12 @@ class SdkHarness(object):
 
   def create_worker(self):
     # type: () -> SdkWorker
-    return SdkWorker(
-        self._bundle_processor_cache, profiler_factory=self._profiler_factory)
+    worker = self._shared_worker
+    if worker is None:
+      worker = SdkWorker(
+          self._bundle_processor_cache, profiler_factory=self._profiler_factory)
+      self._shared_worker = worker
+    return worker
 
 
 class BundleProcessorCache(object):
@@ -463,6 +506,7 @@ class BundleProcessorCache(object):
         list)  # type: DefaultDict[str, List[bundle_processor.BundleProcessor]]
     self.last_access_times = collections.defaultdict(
         float)  # type: DefaultDict[str, float]
+    self._touched_descriptors = set()  # type: set[str]
     self._schedule_periodic_shutdown()
     self._lock = threading.Lock()
     self.data_sampler = data_sampler
@@ -600,14 +644,14 @@ class BundleProcessorCache(object):
       self.known_not_running_instruction_ids[instruction_id] = True
       while len(self.known_not_running_instruction_ids
                 ) > MAX_KNOWN_NOT_RUNNING_INSTRUCTIONS:
-        self.known_not_running_instruction_ids.popitem(last=False)
+        self.known_not_running_instruction_ids.popitem(False)
       descriptor_id, processor = (
           self.active_bundle_processors.pop(instruction_id))
 
     # Make sure that we reset the processor while not holding the lock.
     processor.reset()
     with self._lock:
-      self.last_access_times[descriptor_id] = time.time()
+      self._touched_descriptors.add(descriptor_id)
       self.cached_bundle_processors[descriptor_id].append(processor)
 
   def shutdown(self):
@@ -632,9 +676,13 @@ class BundleProcessorCache(object):
     def shutdown_inactive_bundle_processors():
       # type: () -> None
       inactive_descriptor_ids = []
-      inactive_time = time.time(
-      ) - DEFAULT_BUNDLE_PROCESSOR_CACHE_SHUTDOWN_THRESHOLD_S
+      now = time.time()
+      inactive_time = now - DEFAULT_BUNDLE_PROCESSOR_CACHE_SHUTDOWN_THRESHOLD_S
       with self._lock:
+        if self._touched_descriptors:
+          for descriptor_id in self._touched_descriptors:
+            self.last_access_times[descriptor_id] = now
+          self._touched_descriptors.clear()
         for descriptor_id, last_access_time in self.last_access_times.items():
           if (inactive_time > last_access_time):
             inactive_descriptor_ids.append(descriptor_id)
@@ -671,10 +719,22 @@ class SdkWorker(object):
     # type: (...) -> None
     self.bundle_processor_cache = bundle_processor_cache
     self.profiler_factory = profiler_factory
+    runner_caps = getattr(bundle_processor_cache, 'runner_capabilities', None)
+    if not isinstance(runner_caps, (set, frozenset, list, tuple)):
+      runner_caps = ()
+    self._runner_accepts_short_ids = (
+        common_urns.runner_protocols.MONITORING_INFO_SHORT_IDS.urn in
+        runner_caps)
+    self._runner_accepts_response_elements = (
+        common_urns.runner_protocols.CONTROL_RESPONSE_ELEMENTS_EMBEDDING.urn in
+        runner_caps)
 
   def do_instruction(self, request):
     # type: (beam_fn_api_pb2.InstructionRequest) -> beam_fn_api_pb2.InstructionResponse
     request_type = request.WhichOneof('request')
+    if request_type == 'process_bundle':
+      return self.process_bundle(
+          request.process_bundle, request.instruction_id)
     if request_type:
       # E.g. if register is set, this will call self.register(request.register))
       return getattr(self, request_type)(
@@ -702,6 +762,49 @@ class SdkWorker(object):
         instruction_id=instruction_id,
         register=beam_fn_api_pb2.RegisterResponse())
 
+  def _execute_bundle(self, bundle_processor, request, instruction_id):
+    data_stream_id = getattr(request, 'data_stream_id', '')
+    embedded_elements = (
+        request.elements
+        if (hasattr(request, 'HasField') and request.HasField('elements'))
+        else None)
+    response = beam_fn_api_pb2.InstructionResponse(
+        instruction_id=instruction_id)
+    pb = response.process_bundle
+    pb.SetInParent()
+    out_elements = (
+        pb.elements if (
+            self._runner_accepts_response_elements and
+            getattr(bundle_processor, '_can_embed_outputs', False))
+        else None)
+    if embedded_elements is not None or out_elements is not None:
+      delayed_applications, requests_finalization = (
+          bundle_processor.process_bundle(
+              instruction_id,
+              data_stream_id,
+              embedded_elements=embedded_elements,
+              out_elements=out_elements))
+    else:
+      delayed_applications, requests_finalization = (
+          bundle_processor.process_bundle(instruction_id, data_stream_id))
+    if delayed_applications:
+      pb.residual_roots.extend(delayed_applications)
+    if requests_finalization:
+      pb.requires_finalization = True
+    if (self._runner_accepts_short_ids and
+        SHORT_ID_CACHE.metadata_requested and
+        hasattr(bundle_processor, 'monitoring_data')):
+      bundle_processor.monitoring_data(
+          SHORT_ID_CACHE, out=pb.monitoring_data)
+    else:
+      monitoring_infos = bundle_processor.monitoring_infos()
+      if monitoring_infos:
+        pb.monitoring_infos.extend(monitoring_infos)
+        md = pb.monitoring_data
+        for info in monitoring_infos:
+          md[SHORT_ID_CACHE.get_short_id(info)] = info.payload
+    return response, requests_finalization
+
   def process_bundle(
       self,
       request,  # type: beam_fn_api_pb2.ProcessBundleRequest
@@ -711,23 +814,22 @@ class SdkWorker(object):
     try:
       bundle_processor = self.bundle_processor_cache.get(
           instruction_id, request.process_bundle_descriptor_id)
-      with bundle_processor.state_handler.process_instruction_id(
-          instruction_id, request.cache_tokens):
+      skip_state = (
+          not getattr(bundle_processor, '_needs_state_handler', True) and
+          type(bundle_processor.state_handler) is GlobalCachingStateHandler)
+      if skip_state and not self.profiler_factory:
+        response, requests_finalization = self._execute_bundle(
+            bundle_processor, request, instruction_id)
+      elif skip_state:
         with self.maybe_profile(instruction_id):
-          delayed_applications, requests_finalization = (
-              bundle_processor.process_bundle(
-                  instruction_id, getattr(request, 'data_stream_id', '')))
-          monitoring_infos = bundle_processor.monitoring_infos()
-          response = beam_fn_api_pb2.InstructionResponse(
-              instruction_id=instruction_id,
-              process_bundle=beam_fn_api_pb2.ProcessBundleResponse(
-                  residual_roots=delayed_applications,
-                  monitoring_infos=monitoring_infos,
-                  monitoring_data={
-                      SHORT_ID_CACHE.get_short_id(info): info.payload
-                      for info in monitoring_infos
-                  },
-                  requires_finalization=requests_finalization))
+          response, requests_finalization = self._execute_bundle(
+              bundle_processor, request, instruction_id)
+      else:
+        with bundle_processor.state_handler.process_instruction_id(
+            instruction_id, request.cache_tokens):
+          with self.maybe_profile(instruction_id):
+            response, requests_finalization = self._execute_bundle(
+                bundle_processor, request, instruction_id)
       # Don't release here if finalize is needed.
       if not requests_finalization:
         self.bundle_processor_cache.release(instruction_id)
@@ -769,8 +871,18 @@ class SdkWorker(object):
       return beam_fn_api_pb2.InstructionResponse(
           instruction_id=instruction_id, error=traceback.format_exc())
     if processor:
-      monitoring_infos = processor.monitoring_infos()
       consuming_received_data = processor.consuming_received_data
+      if (self._runner_accepts_short_ids and
+          SHORT_ID_CACHE.metadata_requested and
+          hasattr(processor, 'monitoring_data')):
+        return beam_fn_api_pb2.InstructionResponse(
+            instruction_id=instruction_id,
+            process_bundle_progress=beam_fn_api_pb2.
+            ProcessBundleProgressResponse(
+                monitoring_data=processor.monitoring_data(
+                    SHORT_ID_CACHE, is_final=False),
+                consuming_received_data=consuming_received_data))
+      monitoring_infos = processor.monitoring_infos()
     else:
       # Return an empty response if we aren't running. This can happen
       # if the ProcessBundleRequest has not started or already finished.
@@ -812,18 +924,15 @@ class SdkWorker(object):
     raise RuntimeError(
         'Bundle is not in a finalizable state for %s' % instruction_id)
 
-  @contextlib.contextmanager
+  _NULL_CONTEXT = contextlib.nullcontext()
+
   def maybe_profile(self, instruction_id):
-    # type: (str) -> Iterator[None]
+    # type: (str) -> contextlib.AbstractContextManager[None]
     if self.profiler_factory:
       profiler = self.profiler_factory(instruction_id)
       if profiler:
-        with profiler:
-          yield
-      else:
-        yield
-    else:
-      yield
+        return profiler
+    return self._NULL_CONTEXT
 
 
 class StateHandler(metaclass=abc.ABCMeta):
@@ -1047,6 +1156,87 @@ class ThrowingStateHandler(CachingStateHandler):
         'Unable to handle state requests for ProcessBundleDescriptor.')
 
 
+class _GrpcStateInstructionContext(object):
+  """Slotted context manager replacing @contextlib.contextmanager for GrpcStateHandler."""
+  __slots__ = ('_context', '_bundle_id')
+
+  def __init__(self, context, bundle_id):
+    self._context = context
+    self._bundle_id = bundle_id
+
+  def __enter__(self):
+    ctx = self._context
+    cur = getattr(ctx, 'process_instruction_id', None)
+    if cur is not None:
+      raise RuntimeError('Already bound to %r' % cur)
+    ctx.process_instruction_id = self._bundle_id
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    self._context.process_instruction_id = None
+    return False
+
+
+class _GlobalCachingInstructionContext(object):
+  """Slotted context manager replacing @contextlib.contextmanager for GlobalCachingStateHandler."""
+  __slots__ = ('_handler', '_bundle_id', '_cache_tokens', '_underlying_ctx')
+
+  def __init__(self, handler, bundle_id, cache_tokens):
+    self._handler = handler
+    self._bundle_id = bundle_id
+    self._cache_tokens = cache_tokens
+    self._underlying_ctx = None
+
+  def __enter__(self):
+    ctx = self._handler._context
+    cur_tok = getattr(ctx, 'user_state_cache_token', None)
+    if cur_tok is not None:
+      raise RuntimeError('Cache tokens already set to %s' % cur_tok)
+    si_tokens = getattr(ctx, 'side_input_cache_tokens', None)
+    if si_tokens is None:
+      si_tokens = {}
+      ctx.side_input_cache_tokens = si_tokens
+    elif si_tokens:
+      si_tokens.clear()
+    user_state_cache_token = None
+    cache_tokens = self._cache_tokens
+    if cache_tokens:
+      for cache_token_struct in cache_tokens:
+        if cache_token_struct.HasField("user_state"):
+          # There should only be one user state token present
+          assert not user_state_cache_token
+          user_state_cache_token = cache_token_struct.token
+        elif cache_token_struct.HasField("side_input"):
+          si_tokens[
+              cache_token_struct.side_input.transform_id,
+              cache_token_struct.side_input.
+              side_input_id] = cache_token_struct.token
+    ctx.bundle_cache_token = self._bundle_id
+    ctx.user_state_cache_token = user_state_cache_token
+    uctx = self._handler._underlying.process_instruction_id(self._bundle_id)
+    try:
+      uctx.__enter__()
+    except BaseException:
+      if si_tokens:
+        si_tokens.clear()
+      ctx.user_state_cache_token = None
+      ctx.bundle_cache_token = None
+      raise
+    self._underlying_ctx = uctx
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
+    ctx = self._handler._context
+    try:
+      if self._underlying_ctx is not None:
+        return self._underlying_ctx.__exit__(exc_type, exc_val, exc_tb)
+      return False
+    finally:
+      si_tokens = getattr(ctx, 'side_input_cache_tokens', None)
+      if si_tokens:
+        si_tokens.clear()
+      ctx.user_state_cache_token = None
+      ctx.bundle_cache_token = None
+
+
 class GrpcStateHandler(StateHandler):
 
   _DONE = Sentinel.sentinel
@@ -1055,25 +1245,17 @@ class GrpcStateHandler(StateHandler):
     # type: (beam_fn_api_pb2_grpc.BeamFnStateStub) -> None
     self._lock = threading.Lock()
     self._state_stub = state_stub
-    self._requests = queue.Queue(
-    )  # type: queue.Queue[Union[beam_fn_api_pb2.StateRequest, Sentinel]]
+    self._requests = queue.SimpleQueue(
+    )  # type: queue.SimpleQueue[Union[beam_fn_api_pb2.StateRequest, Sentinel]]
     self._responses_by_id = {}  # type: Dict[str, _Future]
     self._last_id = 0
     self._exception = None  # type: Optional[Exception]
     self._context = threading.local()
     self.start()
 
-  @contextlib.contextmanager
   def process_instruction_id(self, bundle_id):
-    # type: (str) -> Iterator[None]
-    if getattr(self._context, 'process_instruction_id', None) is not None:
-      raise RuntimeError(
-          'Already bound to %r' % self._context.process_instruction_id)
-    self._context.process_instruction_id = bundle_id
-    try:
-      yield
-    finally:
-      self._context.process_instruction_id = None
+    # type: (str) -> _GrpcStateInstructionContext
+    return _GrpcStateInstructionContext(self._context, bundle_id)
 
   def start(self):
     # type: () -> None
@@ -1202,36 +1384,9 @@ class GlobalCachingStateHandler(CachingStateHandler):
     self._get_raw_called = 0
     self._warn_interval = 60.0
 
-  @contextlib.contextmanager
   def process_instruction_id(self, bundle_id, cache_tokens):
-    # type: (str, Iterable[beam_fn_api_pb2.ProcessBundleRequest.CacheToken]) -> Iterator[None]
-    if getattr(self._context, 'user_state_cache_token', None) is not None:
-      raise RuntimeError(
-          'Cache tokens already set to %s' %
-          self._context.user_state_cache_token)
-    self._context.side_input_cache_tokens = {}
-    user_state_cache_token = None
-    for cache_token_struct in cache_tokens:
-      if cache_token_struct.HasField("user_state"):
-        # There should only be one user state token present
-        assert not user_state_cache_token
-        user_state_cache_token = cache_token_struct.token
-      elif cache_token_struct.HasField("side_input"):
-        self._context.side_input_cache_tokens[
-            cache_token_struct.side_input.transform_id,
-            cache_token_struct.side_input.
-            side_input_id] = cache_token_struct.token
-    # TODO: Consider a two-level cache to avoid extra logic and locking
-    # for items cached at the bundle level.
-    self._context.bundle_cache_token = bundle_id
-    try:
-      self._context.user_state_cache_token = user_state_cache_token
-      with self._underlying.process_instruction_id(bundle_id):
-        yield
-    finally:
-      self._context.side_input_cache_tokens = {}
-      self._context.user_state_cache_token = None
-      self._context.bundle_cache_token = None
+    # type: (str, Iterable[beam_fn_api_pb2.ProcessBundleRequest.CacheToken]) -> _GlobalCachingInstructionContext
+    return _GlobalCachingInstructionContext(self, bundle_id, cache_tokens)
 
   def blocking_get(
       self,

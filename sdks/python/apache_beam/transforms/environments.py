@@ -898,8 +898,13 @@ def python_sdk_docker_capabilities():
 
 
 def sdk_base_version_capability():
-  return (
-      SDK_VERSION_CAPABILITY_PREFIX + DockerEnvironment.default_docker_image())
+  # Use hyphenated pre-release suffix (-dev) so Apache SemVer parsers (such as
+  # Dataflow's ParseApacheVersion) recognize dev SDKs as >= 2.27.0 and enable
+  # MONITORING_INFO_SHORT_IDS just like released versions (e.g. 2.80.0).
+  img = DockerEnvironment.default_docker_image()
+  if img.endswith('.dev'):
+    img = img[:-4] + '-dev'
+  return SDK_VERSION_CAPABILITY_PREFIX + img
 
 
 def _python_sdk_capabilities_iter():
@@ -918,6 +923,7 @@ def _python_sdk_capabilities_iter():
   yield common_urns.protocols.SDK_CONSUMING_RECEIVED_DATA.urn
   yield common_urns.protocols.ORDERED_LIST_STATE.urn
   yield common_urns.protocols.NAMED_DATA_STREAMS.urn
+  yield common_urns.protocols.CONTROL_REQUEST_ELEMENTS_EMBEDDING.urn
 
 
 def python_sdk_dependencies(options, tmp_dir=None):

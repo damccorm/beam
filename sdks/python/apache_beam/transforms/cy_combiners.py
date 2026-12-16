@@ -70,6 +70,9 @@ class CountAccumulator(object):
   def __init__(self):
     self.value = 0
 
+  def reset(self):
+    self.value = 0
+
   def add_input(self, unused_element):
     self.value += 1
 
@@ -86,6 +89,9 @@ class CountAccumulator(object):
 
 class SumInt64Accumulator(object):
   def __init__(self):
+    self.value = 0
+
+  def reset(self):
     self.value = 0
 
   def add_input(self, element):
@@ -118,6 +124,9 @@ class MinInt64Accumulator(object):
   def __init__(self):
     self.value = INT64_MAX
 
+  def reset(self):
+    self.value = INT64_MAX
+
   def add_input(self, element):
     element = int(element)
     if not INT64_MIN <= element <= INT64_MAX:
@@ -141,6 +150,9 @@ class MaxInt64Accumulator(object):
   def __init__(self):
     self.value = INT64_MIN
 
+  def reset(self):
+    self.value = INT64_MIN
+
   def add_input(self, element):
     element = int(element)
     if not INT64_MIN <= element <= INT64_MAX:
@@ -162,6 +174,10 @@ class MaxInt64Accumulator(object):
 
 class MeanInt64Accumulator(object):
   def __init__(self):
+    self.sum = 0
+    self.count = 0
+
+  def reset(self):
     self.sum = 0
     self.count = 0
 
@@ -194,6 +210,12 @@ class MeanInt64Accumulator(object):
 
 class DistributionInt64Accumulator(object):
   def __init__(self):
+    self.sum = 0
+    self.count = 0
+    self.min = INT64_MAX
+    self.max = INT64_MIN
+
+  def reset(self):
     self.sum = 0
     self.count = 0
     self.min = INT64_MAX
@@ -266,6 +288,9 @@ class SumDoubleAccumulator(object):
   def __init__(self):
     self.value = 0
 
+  def reset(self):
+    self.value = 0
+
   def add_input(self, element):
     element = float(element)
     self.value += element
@@ -280,6 +305,9 @@ class SumDoubleAccumulator(object):
 
 class MinDoubleAccumulator(object):
   def __init__(self):
+    self.value = _POS_INF
+
+  def reset(self):
     self.value = _POS_INF
 
   def add_input(self, element):
@@ -300,6 +328,9 @@ class MaxDoubleAccumulator(object):
   def __init__(self):
     self.value = _NEG_INF
 
+  def reset(self):
+    self.value = _NEG_INF
+
   def add_input(self, element):
     element = float(element)
     if element > self.value:
@@ -316,6 +347,10 @@ class MaxDoubleAccumulator(object):
 
 class MeanDoubleAccumulator(object):
   def __init__(self):
+    self.sum = 0
+    self.count = 0
+
+  def reset(self):
     self.sum = 0
     self.count = 0
 
@@ -353,6 +388,9 @@ class AllAccumulator(object):
   def __init__(self):
     self.value = True
 
+  def reset(self):
+    self.value = True
+
   def add_input(self, element):
     self.value &= not not element
 
@@ -366,6 +404,9 @@ class AllAccumulator(object):
 
 class AnyAccumulator(object):
   def __init__(self):
+    self.value = False
+
+  def reset(self):
     self.value = False
 
   def add_input(self, element):

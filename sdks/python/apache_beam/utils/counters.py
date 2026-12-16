@@ -213,7 +213,9 @@ class AccumulatorCombineFnCounter(Counter):
     # type: (CounterName, cy_combiners.AccumulatorCombineFn) -> None
     assert isinstance(combine_fn, cy_combiners.AccumulatorCombineFn)
     super().__init__(name, combine_fn)
-    self.reset()
+    self._fast_add_input = self.accumulator.add_input
+    self._fast_add_input_n = self.accumulator.add_input_n
+    self._fast_reset = getattr(self.accumulator, 'reset', None)
 
   def update(self, value):
     self._fast_add_input(value)
@@ -222,15 +224,19 @@ class AccumulatorCombineFnCounter(Counter):
     self._fast_add_input_n(value, n)
 
   def reset(self):
-    self.accumulator = self.combine_fn.create_accumulator()
-    self._fast_add_input = self.accumulator.add_input
-    self._fast_add_input_n = self.accumulator.add_input_n
+    if self._fast_reset is not None:
+      self._fast_reset()
+    else:
+      self.accumulator = self.combine_fn.create_accumulator()
+      self._fast_add_input = self.accumulator.add_input
+      self._fast_add_input_n = self.accumulator.add_input_n
 
 
 class CounterFactory(object):
   """Keeps track of unique counters."""
   def __init__(self):
     self.counters = {}  # type: Dict[CounterName, Counter]
+    self._counter_tuple = ()  # type: tuple[Counter, ...]
 
     # Lock to be acquired when accessing the counters map.
     self._lock = threading.Lock()
@@ -260,13 +266,13 @@ class CounterFactory(object):
         else:
           counter = Counter(name, combine_fn)
         self.counters[name] = counter
+        self._counter_tuple = tuple(self.counters.values())
       return counter
 
   def reset(self):
-    # Counters are cached in state sampler states.
-    with self._lock:
-      for counter in self.counters.values():
-        counter.reset()
+    # Counters are cached in state sampler states. _counter_tuple is an
+    # immutable snapshot replaced only on new counter insertion under _lock.
+    _reset_counter_list(self._counter_tuple)
 
   def get_counters(self):
     """Returns the current set of counters.
@@ -279,3 +285,24 @@ class CounterFactory(object):
     """
     with self._lock:
       return self.counters.values()  # pylint: disable=bad-option-value
+
+
+def _reset_counter_list(counters):
+  n = len(counters)
+  for i in range(n):
+    c = counters[i]
+    acc = c.accumulator
+    if isinstance(acc, cy_combiners.SumInt64Accumulator):
+      sum_acc = acc
+      sum_acc.reset()
+    elif isinstance(acc, cy_combiners.DistributionInt64Accumulator):
+      dist_acc = acc
+      dist_acc.reset()
+    elif isinstance(acc, cy_combiners.MeanInt64Accumulator):
+      mean_acc = acc
+      mean_acc.reset()
+    elif isinstance(acc, cy_combiners.CountAccumulator):
+      cnt_acc = acc
+      cnt_acc.reset()
+    else:
+      c.reset()

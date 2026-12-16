@@ -18,6 +18,7 @@
 """Unit tests for bundle processing."""
 # pytype: skip-file
 
+import contextlib
 import random
 import unittest
 from unittest import mock
@@ -30,6 +31,7 @@ from apache_beam.portability.api import beam_fn_api_pb2
 from apache_beam.runners import common
 from apache_beam.runners.portability.fn_api_runner.worker_handlers import StateServicer
 from apache_beam.runners.worker import bundle_processor
+from apache_beam.runners.worker import data_plane
 from apache_beam.runners.worker import operations
 from apache_beam.runners.worker import sdk_worker
 from apache_beam.runners.worker.bundle_processor import BeamTransformFactory
@@ -1098,6 +1100,284 @@ class NamedDataStreamsTest(unittest.TestCase):
     data_channel_factory.create_data_channel.assert_any_call(
         sink_port, 'named_stream')
     mock_channel_named.output_stream.assert_called_once_with('inst_2', SINK_ID)
+
+
+class ControlElementsEmbeddingTest(unittest.TestCase):
+  """Tests for control request and response elements embedding."""
+  def _make_descriptor(self, num_sinks=1):
+    descriptor = beam_fn_api_pb2.ProcessBundleDescriptor(id='embed_desc')
+    coder_id = 'windowed_bytes'
+    bytes_coder_id = 'bytes_coder'
+    window_coder_id = 'global_window_coder'
+
+    bc = descriptor.coders[bytes_coder_id]
+    bc.spec.urn = common_urns.coders.BYTES.urn
+    wc = descriptor.coders[window_coder_id]
+    wc.spec.urn = common_urns.coders.GLOBAL_WINDOW.urn
+    wvc = descriptor.coders[coder_id]
+    wvc.spec.urn = common_urns.coders.WINDOWED_VALUE.urn
+    wvc.component_coder_ids.extend([bytes_coder_id, window_coder_id])
+
+    pcoll_in = 'pcoll_in'
+    descriptor.pcollections[pcoll_in].unique_name = pcoll_in
+    descriptor.pcollections[pcoll_in].coder_id = coder_id
+
+    src = descriptor.transforms['source']
+    src.spec.urn = bundle_processor.DATA_INPUT_URN
+    src_port = beam_fn_api_pb2.RemoteGrpcPort(coder_id=coder_id)
+    src_port.api_service_descriptor.url = 'localhost:123'
+    src.spec.payload = src_port.SerializeToString()
+    src.outputs['out'] = pcoll_in
+
+    for i in range(num_sinks):
+      sid = 'sink_%d' % i
+      pcoll_out = 'pcoll_out_%d' % i
+      descriptor.pcollections[pcoll_out].unique_name = pcoll_out
+      descriptor.pcollections[pcoll_out].coder_id = coder_id
+      snk = descriptor.transforms[sid]
+      snk.spec.urn = bundle_processor.DATA_OUTPUT_URN
+      snk_port = beam_fn_api_pb2.RemoteGrpcPort(coder_id=coder_id)
+      snk_port.api_service_descriptor.url = 'localhost:123'
+      snk.spec.payload = snk_port.SerializeToString()
+      snk.inputs['in'] = pcoll_in
+      snk.outputs['out'] = pcoll_out
+
+    return descriptor
+
+  def _encode_elements(self, values):
+    from apache_beam.coders import WindowedValueCoder
+    from apache_beam.coders import BytesCoder
+    from apache_beam.coders.coders import GlobalWindowCoder
+    from apache_beam.utils.windowed_value import WindowedValue
+    from apache_beam.transforms.window import GlobalWindow
+    coder_impl = WindowedValueCoder(BytesCoder(), GlobalWindowCoder()).get_impl()
+    out = data_plane.ClosableOutputStream()
+    gw = (GlobalWindow(), )
+    for v in values:
+      coder_impl.encode_to_stream(WindowedValue(v, 0, gw), out, True)
+    return out.get(), coder_impl
+
+  def test_embedded_request_and_response_roundtrip_and_reuse(self):
+    from apache_beam.runners.worker import sdk_worker
+    descriptor = self._make_descriptor(num_sinks=1)
+    data_channel_factory = mock.MagicMock()
+    data_channel_factory._data_buffer_time_limit_ms = 0
+    runner_caps = frozenset([
+        common_urns.runner_protocols.CONTROL_RESPONSE_ELEMENTS_EMBEDDING.urn,
+        common_urns.runner_protocols.MONITORING_INFO_SHORT_IDS.urn,
+    ])
+    state_handler = mock.MagicMock()
+    state_handler.process_instruction_id.return_value = contextlib.nullcontext()
+    cache = sdk_worker.BundleProcessorCache(
+        runner_caps,
+        mock.MagicMock(create_state_handler=mock.MagicMock(
+            return_value=state_handler)),
+        data_channel_factory, {'embed_desc': descriptor})
+    if cache.periodic_shutdown:
+      cache.periodic_shutdown.cancel()
+    worker = sdk_worker.SdkWorker(cache)
+
+    # Run two bundles in sequence to verify BundleProcessor & stream reuse,
+    # both with separate trailing is_last (Runner v2 format) and combined
+    # data + is_last.
+    for idx, (elems, separate_last) in enumerate([
+        ([b'alpha', b'beta'], True),
+        ([b'gamma'], False),
+        ([], True),
+    ]):
+      encoded, wv_coder = self._encode_elements(elems)
+      req = beam_fn_api_pb2.ProcessBundleRequest(
+          process_bundle_descriptor_id='embed_desc')
+      if separate_last:
+        if encoded:
+          req.elements.data.add(
+              instruction_id='i%d' % idx,
+              transform_id='source',
+              data=encoded,
+              is_last=False)
+        req.elements.data.add(
+            instruction_id='i%d' % idx,
+            transform_id='source',
+            is_last=True)
+      else:
+        req.elements.data.add(
+            instruction_id='i%d' % idx,
+            transform_id='source',
+            data=encoded,
+            is_last=True)
+
+      resp = worker.process_bundle(req, 'i%d' % idx)
+      pb = resp.process_bundle
+      self.assertTrue(pb.HasField('elements'))
+      self.assertEqual(len(pb.elements.data), 1)
+      out_blk = pb.elements.data[0]
+      self.assertEqual(out_blk.instruction_id, 'i%d' % idx)
+      self.assertEqual(out_blk.transform_id, 'sink_0')
+      self.assertTrue(out_blk.is_last)
+      decoded = [wv.value for wv in wv_coder.decode_all(out_blk.data)]
+      self.assertEqual(decoded, elems)
+
+    # Data channel must NEVER be touched when both request and response embed!
+    data_channel_factory.create_data_channel.assert_not_called()
+
+  def test_zero_output_stage_leaves_response_elements_unset(self):
+    from apache_beam.runners.worker import sdk_worker
+    descriptor = self._make_descriptor(num_sinks=0)
+    data_channel_factory = mock.MagicMock()
+    data_channel_factory._data_buffer_time_limit_ms = 0
+    runner_caps = frozenset([
+        common_urns.runner_protocols.CONTROL_RESPONSE_ELEMENTS_EMBEDDING.urn,
+    ])
+    state_handler = mock.MagicMock()
+    state_handler.process_instruction_id.return_value = contextlib.nullcontext()
+    cache = sdk_worker.BundleProcessorCache(
+        runner_caps,
+        mock.MagicMock(create_state_handler=mock.MagicMock(
+            return_value=state_handler)),
+        data_channel_factory, {'embed_desc': descriptor})
+    if cache.periodic_shutdown:
+      cache.periodic_shutdown.cancel()
+    worker = sdk_worker.SdkWorker(cache)
+
+    encoded, _ = self._encode_elements([b'x'])
+    req = beam_fn_api_pb2.ProcessBundleRequest(
+        process_bundle_descriptor_id='embed_desc')
+    req.elements.data.add(
+        instruction_id='z1', transform_id='source', data=encoded, is_last=True)
+    resp = worker.process_bundle(req, 'z1')
+    self.assertFalse(resp.process_bundle.HasField('elements'))
+
+  def _make_recording_channel_factory(self, time_limit_ms=0):
+    recorded = []
+
+    class _RecordingChannel(object):
+      def output_stream(self, instruction_id, transform_id):
+        def on_flush(data):
+          if data:
+            recorded.append(
+                beam_fn_api_pb2.Elements.Data(
+                    instruction_id=instruction_id,
+                    transform_id=transform_id,
+                    data=data,
+                    is_last=False))
+
+        def on_close(data):
+          if data:
+            recorded.append(
+                beam_fn_api_pb2.Elements.Data(
+                    instruction_id=instruction_id,
+                    transform_id=transform_id,
+                    data=data,
+                    is_last=False))
+          recorded.append(
+              beam_fn_api_pb2.Elements.Data(
+                  instruction_id=instruction_id,
+                  transform_id=transform_id,
+                  is_last=True))
+
+        return data_plane.ClosableOutputStream.create(
+            on_close, on_flush, time_limit_ms)
+
+    ch = _RecordingChannel()
+    factory = data_plane.InMemoryDataChannelFactory(ch)
+    factory._data_buffer_time_limit_ms = time_limit_ms
+    return factory, recorded
+
+  def test_mid_bundle_flush_falls_back_all_or_nothing_to_data_channel(self):
+    descriptor = self._make_descriptor(num_sinks=2)
+    factory, recorded = self._make_recording_channel_factory()
+    runner_caps = frozenset([
+        common_urns.runner_protocols.CONTROL_RESPONSE_ELEMENTS_EMBEDDING.urn,
+    ])
+    state_handler = mock.MagicMock()
+    state_handler.process_instruction_id.return_value = contextlib.nullcontext()
+    cache = sdk_worker.BundleProcessorCache(
+        runner_caps,
+        mock.MagicMock(create_state_handler=mock.MagicMock(
+            return_value=state_handler)),
+        factory, {'embed_desc': descriptor})
+    if cache.periodic_shutdown:
+      cache.periodic_shutdown.cancel()
+    worker = sdk_worker.SdkWorker(cache)
+
+    # Lower flush threshold on sink_0 only so sink_0 flushes mid-bundle while
+    # sink_1 does not; both must be delivered on the data channel and
+    # ProcessBundleResponse.elements must remain unset.
+    bp = cache.get('prep', 'embed_desc')
+    bp._embed_data_slots[0].stream._size_flush_threshold = 4
+    bp._data_output_ops[0]._size_flush_threshold = 4
+    cache.release('prep')
+
+    encoded, wv_coder = self._encode_elements([b'12345678', b'tail'])
+    req = beam_fn_api_pb2.ProcessBundleRequest(
+        process_bundle_descriptor_id='embed_desc')
+    req.elements.data.add(
+        instruction_id='f1', transform_id='source', data=encoded, is_last=True)
+    resp = worker.process_bundle(req, 'f1')
+    self.assertFalse(resp.process_bundle.HasField('elements'))
+
+    # Verify both sinks delivered all elements + is_last on the data channel.
+    received = {'sink_0': bytearray(), 'sink_1': bytearray()}
+    seen_last = set()
+    for elem in recorded:
+      if elem.instruction_id == 'f1':
+        received[elem.transform_id].extend(elem.data)
+        if elem.is_last:
+          seen_last.add(elem.transform_id)
+    self.assertEqual(seen_last, {'sink_0', 'sink_1'})
+    for sid in ('sink_0', 'sink_1'):
+      decoded = [wv.value for wv in wv_coder.decode_all(bytes(received[sid]))]
+      self.assertEqual(decoded, [b'12345678', b'tail'])
+
+    # Next small bundle on the reused BundleProcessor should embed again cleanly
+    # (and sink_0's buffer was reset after flushing).
+    encoded2, _ = self._encode_elements([b'ok'])
+    req2 = beam_fn_api_pb2.ProcessBundleRequest(
+        process_bundle_descriptor_id='embed_desc')
+    req2.elements.data.add(
+        instruction_id='f2', transform_id='source', data=encoded2, is_last=True)
+    resp2 = worker.process_bundle(req2, 'f2')
+    self.assertTrue(resp2.process_bundle.HasField('elements'))
+    self.assertEqual(
+        {d.transform_id for d in resp2.process_bundle.elements.data},
+        {'sink_0', 'sink_1'})
+
+  def test_time_based_flush_disables_response_embedding(self):
+    descriptor = self._make_descriptor(num_sinks=1)
+    factory, recorded = self._make_recording_channel_factory(time_limit_ms=100)
+    runner_caps = frozenset([
+        common_urns.runner_protocols.CONTROL_RESPONSE_ELEMENTS_EMBEDDING.urn,
+    ])
+    state_handler = mock.MagicMock()
+    state_handler.process_instruction_id.return_value = contextlib.nullcontext()
+    cache = sdk_worker.BundleProcessorCache(
+        runner_caps,
+        mock.MagicMock(create_state_handler=mock.MagicMock(
+            return_value=state_handler)),
+        factory, {'embed_desc': descriptor})
+    if cache.periodic_shutdown:
+      cache.periodic_shutdown.cancel()
+    worker = sdk_worker.SdkWorker(cache)
+
+    encoded, _ = self._encode_elements([b'hi'])
+    req = beam_fn_api_pb2.ProcessBundleRequest(
+        process_bundle_descriptor_id='embed_desc')
+    req.elements.data.add(
+        instruction_id='t1', transform_id='source', data=encoded, is_last=True)
+    resp = worker.process_bundle(req, 't1')
+    self.assertFalse(resp.process_bundle.HasField('elements'))
+    self.assertTrue(any(e.is_last for e in recorded))
+
+  def test_embedded_request_missing_is_last_raises(self):
+    descriptor = self._make_descriptor(num_sinks=1)
+    factory = data_plane.InMemoryDataChannelFactory(
+        data_plane.InMemoryDataChannel())
+    bp = BundleProcessor(frozenset(), descriptor, None, factory)
+    encoded, _ = self._encode_elements([b'a'])
+    el = beam_fn_api_pb2.Elements()
+    el.data.add(instruction_id='m1', transform_id='source', data=encoded)
+    with self.assertRaisesRegex(RuntimeError, 'is_last'):
+      bp.process_bundle('m1', embedded_elements=el)
 
 
 if __name__ == '__main__':

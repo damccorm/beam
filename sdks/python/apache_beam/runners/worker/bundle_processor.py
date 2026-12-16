@@ -68,13 +68,16 @@ from apache_beam.portability.api import beam_fn_api_pb2
 from apache_beam.portability.api import beam_runner_api_pb2
 from apache_beam.runners import common
 from apache_beam.runners import pipeline_context
+from apache_beam.runners.worker import data_plane
 from apache_beam.runners.worker import data_sampler
+from apache_beam.runners.worker import opcounters
 from apache_beam.runners.worker import operation_specs
 from apache_beam.runners.worker import operations
 from apache_beam.runners.worker import statesampler
 from apache_beam.runners.worker.worker_status import thread_dump
 from apache_beam.transforms import TimeDomain
 from apache_beam.transforms import core
+from apache_beam.transforms import cy_combiners
 from apache_beam.transforms import environments
 from apache_beam.transforms import sideinputs
 from apache_beam.transforms import userstate
@@ -91,7 +94,6 @@ if TYPE_CHECKING:
   from apache_beam.portability.api import metrics_pb2
   from apache_beam.runners.sdf_utils import SplitResultPrimary
   from apache_beam.runners.sdf_utils import SplitResultResidual
-  from apache_beam.runners.worker import data_plane
   from apache_beam.runners.worker import sdk_worker
   from apache_beam.transforms.core import Windowing
   from apache_beam.transforms.window import BoundedWindow
@@ -127,7 +129,18 @@ URNS_NEEDING_PCOLLECTIONS = set([
 _LOGGER = logging.getLogger(__name__)
 
 
-class RunnerIOOperation(operations.Operation):
+_FAST_OUTPUT_STREAM_CLS = type(coder_impl.create_OutputStream())
+_INT64_MAX = (1 << 63) - 1
+_INT64_MIN = -(1 << 63)
+_EMPTY_DIST_PAYLOAD = monitoring_infos.encode_distribution_values(
+    0, 0, _INT64_MAX, _INT64_MIN)
+_CYTHON_FILL_BUNDLE_MONITORING_DATA = (
+    getattr(operations, 'fill_bundle_monitoring_data', None)
+    if getattr(statesampler.statesampler_impl, 'fill_exec_monitoring_data',
+               None) is not None else None)
+
+
+class RunnerIOOperation(operations.FastRunnerIOOperation):
   """Common baseclass for runner harness IO operations."""
   def __init__(
       self,
@@ -143,16 +156,26 @@ class RunnerIOOperation(operations.Operation):
     super().__init__(name_context, None, counter_factory, state_sampler)
     self.windowed_coder = windowed_coder
     self.windowed_coder_impl = windowed_coder.get_impl()
+    self._fast_coder_impl = (
+        self.windowed_coder_impl
+        if isinstance(self.windowed_coder_impl, coder_impl.CoderImpl) else None)
     # transform_id represents the consumer for the bytes in the data plane for a
     # DataInputOperation or a producer of these bytes for a DataOutputOperation.
     self.transform_id = transform_id
     self.data_channel_factory = data_channel_factory
+    self._default_data_channel: Optional[data_plane.DataChannel] = None
     for _, consumer_ops in consumers.items():
       for consumer in consumer_ops:
         self.add_receiver(consumer, 0)
 
   def get_data_channel(
       self, data_stream_id: Optional[str] = None) -> data_plane.DataChannel:
+    if not data_stream_id:
+      ch = self._default_data_channel
+      if ch is None:
+        ch = self.data_channel_factory(data_stream_id)
+        self._default_data_channel = ch
+      return ch
     return self.data_channel_factory(data_stream_id)
 
 
@@ -183,11 +206,17 @@ class DataOutputOperation(RunnerIOOperation):
   def set_output_stream(
       self, output_stream: data_plane.ClosableOutputStream) -> None:
     self.output_stream = output_stream
-
-  def process(self, windowed_value: windowed_value.WindowedValue) -> None:
-    self.windowed_coder_impl.encode_to_stream(
-        windowed_value, self.output_stream, True)
-    self.output_stream.maybe_flush()
+    if isinstance(output_stream, _FAST_OUTPUT_STREAM_CLS):
+      self._fast_output_stream = output_stream
+      if type(output_stream).__name__ in (
+          'SizeBasedBufferingClosableOutputStream',
+          'TimeBasedBufferingClosableOutputStream'):
+        self._size_flush_threshold = output_stream._size_flush_threshold
+      else:
+        self._size_flush_threshold = -1
+    else:
+      self._fast_output_stream = None
+      self._size_flush_threshold = -1
 
   def finish(self) -> None:
     super().finish()
@@ -218,27 +247,26 @@ class DataInputOperation(RunnerIOOperation):
         data_channel_factory=data_channel_factory)
 
     self.consumer = next(iter(consumers.values()))
-    self.splitting_lock = threading.Lock()
-    self.index = -1
-    self.stop = sys.maxsize
     self.started = False
 
   def setup(self, data_sampler=None):
     super().setup(data_sampler)
     # We must do this manually as we don't have a spec or spec.output_coders.
-    self.receivers = [
-        operations.ConsumerSet.create(
-            counter_factory=self.counter_factory,
-            step_name=self.name_context.step_name,
-            output_index=0,
-            consumers=self.consumer,
-            coder=self.windowed_coder,
-            producer_type_hints=self._get_runtime_performance_hints(),
-            producer_batch_converter=self.get_output_batch_converter())
-    ]
+    receiver = operations.ConsumerSet.create(
+        counter_factory=self.counter_factory,
+        step_name=self.name_context.step_name,
+        output_index=0,
+        consumers=self.consumer,
+        coder=self.windowed_coder,
+        producer_type_hints=self._get_runtime_performance_hints(),
+        producer_batch_converter=self.get_output_batch_converter())
+    self.receivers = [receiver]
+    self._fast_receiver = (
+        receiver if isinstance(receiver, operations.ConsumerSet) else None)
 
   def start(self) -> None:
-    super().start()
+    if not self.setup_done or self.data_sampler is not None:
+      super().start()
     with self.splitting_lock:
       self.started = True
 
@@ -246,6 +274,12 @@ class DataInputOperation(RunnerIOOperation):
     self.output(windowed_value)
 
   def process_encoded(self, encoded_windowed_values: bytes) -> None:
+    if (self._fast_receiver is not None and
+        self._fast_coder_impl is not None and
+        self._fast_receiver is self.receivers[0] and
+        self._fast_coder_impl is self.windowed_coder_impl):
+      self._process_encoded_fast(encoded_windowed_values)
+      return
     input_stream = coder_impl.create_InputStream(encoded_windowed_values)
     decode_from_stream = self.windowed_coder_impl.decode_from_stream
     output = self.receivers[0].receive
@@ -288,32 +322,36 @@ class DataInputOperation(RunnerIOOperation):
           Iterable[operations.SdfSplitResultsPrimary],
           Iterable[operations.SdfSplitResultsResidual],
           int]]:
-    with self.splitting_lock:
-      if not self.started:
-        return None
-      if self.index == -1:
-        # We are "finished" with the (non-existent) previous element.
-        current_element_progress = 1.0
-      else:
-        current_element_progress_object = (
-            self.receivers[0].current_element_progress())
-        if current_element_progress_object is None:
-          current_element_progress = 0.5
+    self._split_requested += 1
+    try:
+      with self.splitting_lock:
+        if not self.started:
+          return None
+        if self.index == -1:
+          # We are "finished" with the (non-existent) previous element.
+          current_element_progress = 1.0
         else:
-          current_element_progress = (
-              current_element_progress_object.fraction_completed)
-      # Now figure out where to split.
-      split = self._compute_split(
-          self.index,
-          current_element_progress,
-          self.stop,
-          fraction_of_remainder,
-          total_buffer_size,
-          allowed_split_points,
-          self.receivers[0].try_split)
-      if split:
-        self.stop = split[-1]
-      return split
+          current_element_progress_object = (
+              self.receivers[0].current_element_progress())
+          if current_element_progress_object is None:
+            current_element_progress = 0.5
+          else:
+            current_element_progress = (
+                current_element_progress_object.fraction_completed)
+        # Now figure out where to split.
+        split = self._compute_split(
+            self.index,
+            current_element_progress,
+            self.stop,
+            fraction_of_remainder,
+            total_buffer_size,
+            allowed_split_points,
+            self.receivers[0].try_split)
+        if split:
+          self.stop = split[-1]
+        return split
+    finally:
+      self._split_requested -= 1
 
   @staticmethod
   def _compute_split(
@@ -381,7 +419,9 @@ class DataInputOperation(RunnerIOOperation):
     with self.splitting_lock:
       self.index = -1
       self.stop = sys.maxsize
-    super().reset()
+    mc = self.metrics_container
+    if mc.metrics:
+      mc.reset()
 
 
 class _StateBackedIterable(object):
@@ -1114,13 +1154,15 @@ class FnApiUserStateContext(userstate.UserStateContext):
       raise NotImplementedError(state_spec)
 
   def commit(self) -> None:
-    for state in self._all_states.values():
-      state.commit()
+    if self._all_states:
+      for state in self._all_states.values():
+        state.commit()
 
   def reset(self) -> None:
-    for state in self._all_states.values():
-      state.finalize()
-    self._all_states = {}
+    if self._all_states:
+      for state in self._all_states.values():
+        state.finalize()
+      self._all_states = {}
 
 
 def memoize(func):
@@ -1172,6 +1214,59 @@ def _verify_descriptor_created_in_a_compatible_env(
   # TODO: Consider warning on mismatches in versions of installed packages.
 
 
+_EMBED_STREAM_SHRINK_THRESHOLD = 1 << 20  # 1 MiB
+
+
+class _EmbedOutputSlot(object):
+  """Reusable output buffer slot for control response elements embedding."""
+  __slots__ = (
+      'processor',
+      'op',
+      'transform_id',
+      'timer_family_id',
+      'timer_info',
+      'stream',
+      'fallback_stream',
+  )
+
+  def __init__(
+      self,
+      processor: 'BundleProcessor',
+      op: Optional['DataOutputOperation'],
+      transform_id: str,
+      timer_family_id: Optional[str],
+      timer_info: Optional['TimerInfo'],
+  ) -> None:
+    self.processor = processor
+    self.op = op
+    self.transform_id = transform_id
+    self.timer_family_id = timer_family_id
+    self.timer_info = timer_info
+    self.fallback_stream: Optional[data_plane.ClosableOutputStream] = None
+    self.stream = data_plane.SizeBasedBufferingClosableOutputStream(
+        close_callback=None, flush_callback=self._on_flush)
+
+  def _on_flush(self, data: bytes) -> None:
+    if not data:
+      return
+    proc = self.processor
+    proc._any_output_flushed = True
+    fb = self.fallback_stream
+    if fb is None:
+      fb = proc._open_fallback_stream(self)
+      self.fallback_stream = fb
+    fb.write(data)
+    fb.flush()
+
+  def reset_stream(self) -> None:
+    self.stream = data_plane.SizeBasedBufferingClosableOutputStream(
+        close_callback=None, flush_callback=self._on_flush)
+    if self.op is not None:
+      self.op.set_output_stream(self.stream)
+    elif self.timer_info is not None:
+      self.timer_info.output_stream = self.stream
+
+
 class BundleProcessor(object):
   """ A class for processing bundles of elements. """
   def __init__(
@@ -1204,19 +1299,17 @@ class BundleProcessor(object):
     _verify_descriptor_created_in_a_compatible_env(process_bundle_descriptor)
     # There is no guarantee that the runner only set
     # timer_api_service_descriptor when having timers. So this field cannot be
-    # used as an indicator of timers.
-    if self.process_bundle_descriptor.timer_api_service_descriptor.url:
-      self.timer_data_channel = (
-          data_channel_factory.create_data_channel_from_url(
-              self.process_bundle_descriptor.timer_api_service_descriptor.url))
-    else:
-      self.timer_data_channel = None
+    # used as an indicator of timers. Open the timer data channel lazily in
+    # _get_timer_data_channel() so stages without timers (or with embedded
+    # control-plane elements) avoid opening an idle gRPC BeamFnData stream.
+    self.timer_data_channel: Optional[data_plane.DataChannel] = None
 
     # A mapping of
     # {(transform_id, timer_family_id): TimerInfo}
     # The mapping is empty when there is no timer_family_specs in the
     # ProcessBundleDescriptor.
     self.timers_info: dict[tuple[str, str], TimerInfo] = {}
+    self._needs_state_handler = True
 
     # TODO(robertwb): Figure out the correct prefix to use for output counters
     # from StateSampler.
@@ -1252,6 +1345,68 @@ class BundleProcessor(object):
     for op in reversed(self.ops.values()):
       op.setup(self.data_sampler)
     self.splitting_lock = threading.Lock()
+    self._op_tag_to_pcoll = [
+        (
+            transform_id,
+            op,
+            dict(self.process_bundle_descriptor.transforms[transform_id].outputs)
+        ) for transform_id, op in self.ops.items()
+    ]
+    self._monitoring_plan_cache = None
+    self._monitoring_plan_lock = threading.Lock()
+    # Mirrors Java's ExecutionStateSampler / Metrics.BundleProcessingThread*:
+    # emit zero/empty counters on the first final report so the runner learns
+    # all short IDs and initializes metrics to 0, then omit unchanged zero/empty
+    # entries on subsequent reused bundles to shrink ProcessBundleResponse.
+    self._monitoring_data_reported_once = False
+    self._progress_reported_in_bundle = False
+    self._ops_tuple = tuple(self.ops.values())
+    self._ops_reversed = tuple(reversed(self._ops_tuple))
+    self._data_output_ops = tuple(
+        op for op in self._ops_tuple if isinstance(op, DataOutputOperation))
+    self._data_input_ops = tuple(
+        op for op in self._ops_tuple if isinstance(op, DataInputOperation))
+    self._input_op_by_transform_id = {
+        op.transform_id: op for op in self._data_input_ops
+    }
+    self._has_timer_descriptor_url = bool(
+        self.process_bundle_descriptor.timer_api_service_descriptor.url)
+    self._single_input_op = (
+        self._data_input_ops[0] if len(self._data_input_ops) == 1 else None)
+    self._single_expected_inputs = (
+        (self._single_input_op.transform_id, )
+        if self._single_input_op is not None else None)
+    self._finalizable_ops = tuple(
+        op for op in self._ops_tuple
+        if type(op).needs_finalization is not
+        operations.Operation.needs_finalization and
+        not (type(op) is operations.DoOperation and
+             not op._has_bundle_finalization))
+    self._runner_accepts_response_elements = (
+        common_urns.runner_protocols.CONTROL_RESPONSE_ELEMENTS_EMBEDDING.urn in
+        runner_capabilities)
+    time_limit_ms = getattr(
+        data_channel_factory, '_data_buffer_time_limit_ms', 0)
+    self._has_time_flush = (
+        isinstance(time_limit_ms, (int, float)) and time_limit_ms > 0)
+    self._can_embed_outputs = (
+        self._runner_accepts_response_elements and not self._has_time_flush and
+        bool(self._data_output_ops or self.timers_info))
+    self._embed_data_slots: tuple[_EmbedOutputSlot, ...] = ()
+    self._embed_timer_slots: tuple[_EmbedOutputSlot, ...] = ()
+    self._embed_slots: tuple[_EmbedOutputSlot, ...] = ()
+    self._embed_streams_bound = False
+    self._embed_instruction_id: Optional[str] = None
+    self._embed_data_stream_id: Optional[str] = None
+    self._any_output_flushed = False
+    if self._can_embed_outputs:
+      self._embed_data_slots = tuple(
+          _EmbedOutputSlot(self, op, op.transform_id, None, None)
+          for op in self._data_output_ops)
+      self._embed_timer_slots = tuple(
+          _EmbedOutputSlot(self, None, tid, tfid, timer_info)
+          for (tid, tfid), timer_info in self.timers_info.items())
+      self._embed_slots = self._embed_data_slots + self._embed_timer_slots
 
   def create_execution_tree(
       self, descriptor: beam_fn_api_pb2.ProcessBundleDescriptor
@@ -1306,124 +1461,320 @@ class BundleProcessor(object):
           for consumer in pcoll_consumers[pcoll]
       ])
 
-    return collections.OrderedDict([(
+    ops = collections.OrderedDict([(
         transform_id,
         cast(operations.DoOperation,
              get_operation(transform_id))) for transform_id in sorted(
                  descriptor.transforms, key=topological_height, reverse=True)])
+    self._needs_state_handler = transform_factory._uses_state_handler
+    return ops
 
   def reset(self) -> None:
     self.counter_factory.reset()
     self.state_sampler.reset()
+    self._progress_reported_in_bundle = False
     # Side input caches.
-    for op in self.ops.values():
+    for op in self._ops_tuple:
       op.reset()
+
+  def _get_timer_data_channel(
+      self, data_stream_id: Optional[str]) -> Optional[data_plane.DataChannel]:
+    if self._has_timer_descriptor_url:
+      return self.data_channel_factory.create_data_channel_from_url(
+          self.process_bundle_descriptor.timer_api_service_descriptor.url,
+          data_stream_id=data_stream_id)
+    return self.timer_data_channel
+
+  def _open_fallback_stream(
+      self, slot: _EmbedOutputSlot) -> data_plane.ClosableOutputStream:
+    instruction_id = self._embed_instruction_id
+    assert instruction_id is not None
+    if slot.op is not None:
+      data_channel = slot.op.get_data_channel(self._embed_data_stream_id)
+      return data_channel.output_stream(instruction_id, slot.transform_id)
+    timer_channel = self._get_timer_data_channel(self._embed_data_stream_id)
+    assert timer_channel is not None
+    assert slot.timer_family_id is not None
+    return timer_channel.output_timer_stream(
+        instruction_id, slot.transform_id, slot.timer_family_id)
+
+  def _flush_all_embed_slots_to_channel(self) -> None:
+    for slot in self._embed_slots:
+      st = slot.stream
+      payload = st.get()
+      fb = slot.fallback_stream
+      if len(payload) > _EMBED_STREAM_SHRINK_THRESHOLD or fb is not None:
+        slot.reset_stream()
+      else:
+        st._clear()
+      if fb is None:
+        fb = self._open_fallback_stream(slot)
+      else:
+        slot.fallback_stream = None
+      if payload:
+        fb.write(payload)
+      fb.close()
 
   def process_bundle(
       self,
       instruction_id: str,
-      data_stream_id: Optional[str] = None
+      data_stream_id: Optional[str] = None,
+      embedded_elements: Optional[beam_fn_api_pb2.Elements] = None,
+      out_elements: Optional[beam_fn_api_pb2.Elements] = None,
   ) -> tuple[list[beam_fn_api_pb2.DelayedBundleApplication], bool]:
-
-    expected_input_ops: list[DataInputOperation] = []
-
-    for op in self.ops.values():
-      if isinstance(op, DataOutputOperation):
+    embed_outputs = self._can_embed_outputs and out_elements is not None
+    timer_data_channel = None
+    if embed_outputs:
+      self._embed_instruction_id = instruction_id
+      self._embed_data_stream_id = data_stream_id
+      self._any_output_flushed = False
+      if not self._embed_streams_bound:
+        for slot in self._embed_data_slots:
+          assert slot.op is not None
+          slot.op.set_output_stream(slot.stream)
+        for slot in self._embed_timer_slots:
+          assert slot.timer_info is not None
+          assert slot.timer_family_id is not None
+          slot.timer_info.output_stream = slot.stream
+          self.ops[slot.transform_id].add_timer_info(
+              slot.timer_family_id, slot.timer_info)
+        self._embed_streams_bound = True
+    else:
+      self._embed_streams_bound = False
+      for op in self._data_output_ops:
         # TODO(robertwb): Is there a better way to pass the instruction id to
         # the operation?
         data_channel = op.get_data_channel(data_stream_id)
         op.set_output_stream(
             data_channel.output_stream(instruction_id, op.transform_id))
-      elif isinstance(op, DataInputOperation):
-        # We must wait until we receive "end of stream" for each of these ops.
-        expected_input_ops.append(op)
+      if self.timers_info:
+        timer_data_channel = self._get_timer_data_channel(data_stream_id)
+        if timer_data_channel:
+          for ((transform_id, timer_family_id),
+               timer_info) in self.timers_info.items():
+            output_stream = timer_data_channel.output_timer_stream(
+                instruction_id, transform_id, timer_family_id)
+            timer_info.output_stream = output_stream
+            self.ops[transform_id].add_timer_info(timer_family_id, timer_info)
 
     try:
       execution_context = ExecutionContext(instruction_id=instruction_id)
       self.current_instruction_id = instruction_id
       self.state_sampler.start()
+      debug_enabled = _LOGGER.isEnabledFor(logging.DEBUG)
       # Start all operations.
-      for op in reversed(self.ops.values()):
-        _LOGGER.debug('start %s', op)
-        op.execution_context = execution_context
-        op.start()
+      if debug_enabled:
+        for op in self._ops_reversed:
+          _LOGGER.debug('start %s', op)
+          op.execution_context = execution_context
+          op.start()
+      else:
+        for op in self._ops_reversed:
+          op.execution_context = execution_context
+          op.start()
 
-      # Each data_channel is mapped to a list of expected inputs which includes
-      # both data input and timer input. The data input is identied by
-      # transform_id. The data input is identified by
-      # (transform_id, timer_family_id).
-      data_channels: collections.defaultdict[
-          data_plane.DataChannel,
-          list[Union[str, tuple[str, str]]]] = collections.defaultdict(list)
-
-      # Add expected data inputs for each data channel.
-      input_op_by_transform_id = {}
-      for input_op in expected_input_ops:
-        data_channel = input_op.get_data_channel(data_stream_id)
-        data_channels[data_channel].append(input_op.transform_id)
-        input_op_by_transform_id[input_op.transform_id] = input_op
-
-      # Update timer_data channel with expected timer inputs.
-      timer_data_channel = None
-      if self.process_bundle_descriptor.timer_api_service_descriptor.url:
-        timer_data_channel = (
-            self.data_channel_factory.create_data_channel_from_url(
-                self.process_bundle_descriptor.timer_api_service_descriptor.url,
-                data_stream_id=data_stream_id))
-      elif self.timer_data_channel:
-        timer_data_channel = self.timer_data_channel
-
-      if timer_data_channel:
-        data_channels[timer_data_channel].extend(list(self.timers_info.keys()))
-
-        # Set up timer output stream for DoOperation.
-        for ((transform_id, timer_family_id),
-             timer_info) in self.timers_info.items():
-          output_stream = timer_data_channel.output_timer_stream(
-              instruction_id, transform_id, timer_family_id)
-          timer_info.output_stream = output_stream
-          self.ops[transform_id].add_timer_info(timer_family_id, timer_info)
-
-      # Process data and timer inputs
-      # We are currently not consuming received data.
+      # Fast path: single data input and no timers in this stage (common case for
+      # streaming and batch bundles).
       self.consuming_received_data = False
-      for data_channel, expected_inputs in data_channels.items():
-        for element in data_channel.input_elements(instruction_id,
-                                                   expected_inputs):
-          # Since we have received a set of elements and are consuming it.
+      single_input_op = self._single_input_op
+      if embedded_elements is not None:
+        if single_input_op is not None and not self.timers_info:
+          process_encoded = single_input_op.process_encoded
+          expected_tid = single_input_op.transform_id
+          saw_last = False
+          for data in embedded_elements.data:
+            if data.transform_id != expected_tid:
+              raise RuntimeError(
+                  'Unexpected transform_id %r in embedded ProcessBundleRequest '
+                  'elements (expected %r).' % (data.transform_id, expected_tid))
+            if saw_last:
+              raise RuntimeError(
+                  'Received data after is_last for transform %r in embedded '
+                  'ProcessBundleRequest elements.' % expected_tid)
+            if data.data:
+              self.consuming_received_data = True
+              process_encoded(data.data)
+              self.consuming_received_data = False
+            if data.is_last:
+              saw_last = True
+          if not saw_last:
+            raise RuntimeError(
+                'Elements embedded in ProcessBundleRequest do not contain '
+                'is_last terminator for transform %r.' % expected_tid)
+          if embedded_elements.timers:
+            raise RuntimeError(
+                'Unexpected timers in embedded ProcessBundleRequest elements.')
+        else:
+          input_op_by_transform_id = self._input_op_by_transform_id
+          expected_set: set[Union[str, tuple[str, str]]] = set(
+              input_op_by_transform_id.keys())
+          if self.timers_info:
+            expected_set.update(self.timers_info.keys())
+          done_set: set[Union[str, tuple[str, str]]] = set()
+          for data in embedded_elements.data:
+            tid = data.transform_id
+            input_op = input_op_by_transform_id.get(tid)
+            if input_op is None:
+              raise RuntimeError(
+                  'Unexpected transform_id %r in embedded ProcessBundleRequest '
+                  'elements.' % tid)
+            if tid in done_set:
+              raise RuntimeError(
+                  'Received data after is_last for transform %r in embedded '
+                  'ProcessBundleRequest elements.' % tid)
+            if data.data:
+              self.consuming_received_data = True
+              input_op.process_encoded(data.data)
+              self.consuming_received_data = False
+            if data.is_last:
+              done_set.add(tid)
+          for timer in embedded_elements.timers:
+            tkey = (timer.transform_id, timer.timer_family_id)
+            timer_info_in = self.timers_info.get(tkey)
+            if timer_info_in is None:
+              raise RuntimeError(
+                  'Unexpected timer %r in embedded ProcessBundleRequest '
+                  'elements.' % (tkey, ))
+            if tkey in done_set:
+              raise RuntimeError(
+                  'Received timer after is_last for %r in embedded '
+                  'ProcessBundleRequest elements.' % (tkey, ))
+            if timer.timers:
+              self.consuming_received_data = True
+              timer_coder_impl = timer_info_in.timer_coder_impl
+              op_for_timer = self.ops[timer.transform_id]
+              for timer_data in timer_coder_impl.decode_all(timer.timers):
+                op_for_timer.process_timer(timer.timer_family_id, timer_data)
+              self.consuming_received_data = False
+            if timer.is_last:
+              done_set.add(tkey)
+          if done_set != expected_set:
+            raise RuntimeError(
+                'Elements embedded in ProcessBundleRequest do not contain '
+                'stream terminators for all data and timer inputs. '
+                'Unterminated endpoints: %r' % (expected_set - done_set, ))
+      elif single_input_op is not None and not self.timers_info:
+        data_channel = single_input_op.get_data_channel(data_stream_id)
+        process_encoded = single_input_op.process_encoded
+        data_cls = beam_fn_api_pb2.Elements.Data
+        for element in data_channel.input_elements(
+            instruction_id, self._single_expected_inputs):
           self.consuming_received_data = True
-          if isinstance(element, beam_fn_api_pb2.Elements.Timers):
-            timer_coder_impl = (
-                self.timers_info[(
-                    element.transform_id,
-                    element.timer_family_id)].timer_coder_impl)
-            for timer_data in timer_coder_impl.decode_all(element.timers):
-              self.ops[element.transform_id].process_timer(
-                  element.timer_family_id, timer_data)
-          elif isinstance(element, beam_fn_api_pb2.Elements.Data):
-            input_op_by_transform_id[element.transform_id].process_encoded(
-                element.data)
-          # We are done consuming the set of elements.
+          if type(element) is data_cls or isinstance(element, data_cls):
+            process_encoded(element.data)
           self.consuming_received_data = False
+      else:
+        # Each data_channel is mapped to a list of expected inputs which
+        # includes both data input and timer input. The data input is
+        # identified by transform_id. The timer input is identified by
+        # (transform_id, timer_family_id).
+        data_channels: collections.defaultdict[
+            data_plane.DataChannel,
+            list[Union[str, tuple[str, str]]]] = collections.defaultdict(list)
+
+        # Add expected data inputs for each data channel.
+        input_op_by_transform_id = self._input_op_by_transform_id
+        for input_op in self._data_input_ops:
+          data_channel = input_op.get_data_channel(data_stream_id)
+          data_channels[data_channel].append(input_op.transform_id)
+
+        # Update timer_data channel with expected timer inputs (only when this
+        # stage actually defines timers).
+        if self.timers_info:
+          if timer_data_channel is None:
+            timer_data_channel = self._get_timer_data_channel(data_stream_id)
+          if timer_data_channel:
+            data_channels[timer_data_channel].extend(
+                list(self.timers_info.keys()))
+
+        # Process data and timer inputs
+        for data_channel, expected_inputs in data_channels.items():
+          for element in data_channel.input_elements(instruction_id,
+                                                     expected_inputs):
+            # Since we have received a set of elements and are consuming it.
+            self.consuming_received_data = True
+            if isinstance(element, beam_fn_api_pb2.Elements.Timers):
+              timer_coder_impl = (
+                  self.timers_info[(
+                      element.transform_id,
+                      element.timer_family_id)].timer_coder_impl)
+              for timer_data in timer_coder_impl.decode_all(element.timers):
+                self.ops[element.transform_id].process_timer(
+                    element.timer_family_id, timer_data)
+            elif isinstance(element, beam_fn_api_pb2.Elements.Data):
+              input_op_by_transform_id[element.transform_id].process_encoded(
+                  element.data)
+            # We are done consuming the set of elements.
+            self.consuming_received_data = False
 
       # Finish all operations.
-      for op in self.ops.values():
-        _LOGGER.debug('finish %s', op)
-        op.finish()
+      if debug_enabled:
+        for op in self._ops_tuple:
+          _LOGGER.debug('finish %s', op)
+          op.finish()
+      else:
+        for op in self._ops_tuple:
+          op.finish()
 
-      # Close every timer output stream
-      for timer_info in self.timers_info.values():
-        assert timer_info.output_stream is not None
-        timer_info.output_stream.close()
+      if embed_outputs:
+        if not self._any_output_flushed:
+          total_embed_size = 0
+          for slot in self._embed_slots:
+            total_embed_size += slot.stream.size()
+          if total_embed_size <= data_plane._DEFAULT_SIZE_FLUSH_THRESHOLD:
+            assert out_elements is not None
+            data_rep = out_elements.data
+            for slot in self._embed_data_slots:
+              st = slot.stream
+              payload = st.get()
+              if len(payload) > _EMBED_STREAM_SHRINK_THRESHOLD:
+                slot.reset_stream()
+              else:
+                st._clear()
+              data_rep.add(
+                  instruction_id=instruction_id,
+                  transform_id=slot.transform_id,
+                  data=payload,
+                  is_last=True)
+            if self._embed_timer_slots:
+              timers_rep = out_elements.timers
+              for slot in self._embed_timer_slots:
+                st = slot.stream
+                payload = st.get()
+                if len(payload) > _EMBED_STREAM_SHRINK_THRESHOLD:
+                  slot.reset_stream()
+                else:
+                  st._clear()
+                timers_rep.add(
+                    instruction_id=instruction_id,
+                    transform_id=slot.transform_id,
+                    timer_family_id=slot.timer_family_id,
+                    timers=payload,
+                    is_last=True)
+          else:
+            self._flush_all_embed_slots_to_channel()
+        else:
+          self._flush_all_embed_slots_to_channel()
+      elif self.timers_info:
+        # Close every timer output stream
+        for timer_info in self.timers_info.values():
+          assert timer_info.output_stream is not None
+          timer_info.output_stream.close()
 
-      return ([
-          self.delayed_bundle_application(op, residual)
-          for op, residual in execution_context.delayed_applications
-      ],
-              self.requires_finalization())
+      delayed_apps = (
+          [
+              self.delayed_bundle_application(op, residual)
+              for op, residual in execution_context.delayed_applications
+          ] if execution_context.delayed_applications else [])
+      return (delayed_apps, self.requires_finalization())
 
     finally:
       self.consuming_received_data = False
+      if embed_outputs:
+        for slot in self._embed_slots:
+          if slot.stream.size():
+            slot.stream._clear()
+          slot.fallback_stream = None
       # Ensure any in-flight split attempts complete.
       with self.splitting_lock:
         self.current_instruction_id = None
@@ -1435,7 +1786,10 @@ class BundleProcessor(object):
     return beam_fn_api_pb2.FinalizeBundleResponse()
 
   def requires_finalization(self) -> bool:
-    return any(op.needs_finalization() for op in self.ops.values())
+    for op in self._finalizable_ops:
+      if op.needs_finalization():
+        return True
+    return False
 
   def try_split(
       self, bundle_split_request: beam_fn_api_pb2.ProcessBundleSplitRequest
@@ -1528,13 +1882,349 @@ class BundleProcessor(object):
     """Returns the list of MonitoringInfos collected processing this bundle."""
     # Construct a new dict first to remove duplicates.
     all_monitoring_infos_dict = {}
-    for transform_id, op in self.ops.items():
-      tag_to_pcollection_id = self.process_bundle_descriptor.transforms[
-          transform_id].outputs
+    for transform_id, op, tag_to_pcollection_id in self._op_tag_to_pcoll:
       all_monitoring_infos_dict.update(
-          op.monitoring_infos(transform_id, dict(tag_to_pcollection_id)))
+          op.monitoring_infos(transform_id, tag_to_pcollection_id))
 
     return list(all_monitoring_infos_dict.values())
+
+  def _build_monitoring_plan(self, short_id_cache):
+    """Build immutable per-bundle short-id extraction plan for all ops."""
+    from apache_beam.metrics import cells as metric_cells
+    from apache_beam.portability.api import metrics_pb2 as _metrics_pb2
+
+    std_mon_fns = (
+        operations.Operation.monitoring_infos,
+        operations.SdfProcessSizedElements.monitoring_infos,
+        DataInputOperation.monitoring_infos,
+    )
+    std_exec_fns = (operations.Operation.execution_time_monitoring_infos, )
+    std_pcoll_fns = (
+        operations.Operation.pcollection_count_monitoring_infos,
+        operations.DoOperation.pcollection_count_monitoring_infos,
+    )
+    std_user_fns = (operations.Operation.user_monitoring_infos, )
+
+    exec_entries = []
+    pcoll_entries = []
+    data_input_entries = []
+    sdf_entries = []
+    user_entries = []
+    fallback_entries = []
+
+    def _reg_counter(urn, ptransform=None, pcollection=None):
+      return short_id_cache.get_short_id(
+          monitoring_infos.int64_counter(
+              urn, 0, ptransform=ptransform, pcollection=pcollection))
+
+    def _reg_dist(urn, pcollection=None):
+      return short_id_cache.get_short_id(
+          monitoring_infos.int64_distribution(
+              urn,
+              operations.DistributionData(0, 0, 0, 0),
+              pcollection=pcollection))
+
+    for transform_id, op, tag_to_pcoll in self._op_tag_to_pcoll:
+      op_cls = type(op)
+      if (op_cls.monitoring_infos not in std_mon_fns or
+          op_cls.execution_time_monitoring_infos not in std_exec_fns or
+          op_cls.pcollection_count_monitoring_infos not in std_pcoll_fns or
+          op_cls.user_monitoring_infos not in std_user_fns):
+        fallback_entries.append((transform_id, op, tag_to_pcoll))
+        continue
+
+      exec_entries.append((
+          op.scoped_start_state,
+          op.scoped_process_state,
+          op.scoped_finish_state,
+          _reg_counter(
+              monitoring_infos.START_BUNDLE_MSECS_URN, ptransform=transform_id),
+          _reg_counter(
+              monitoring_infos.PROCESS_BUNDLE_MSECS_URN,
+              ptransform=transform_id),
+          _reg_counter(
+              monitoring_infos.FINISH_BUNDLE_MSECS_URN,
+              ptransform=transform_id),
+          _reg_counter(
+              monitoring_infos.TOTAL_MSECS_URN, ptransform=transform_id),
+      ))
+
+      # PCollection element count & sampled byte size receivers
+      seen_pcolls = set()
+      if isinstance(op, operations.DoOperation) and op.tagged_receivers:
+        for tag, receiver in op.tagged_receivers.items():
+          tag_str = str(tag)
+          if tag_str not in tag_to_pcoll:
+            continue
+          pcoll_id = tag_to_pcoll[tag_str]
+          seen_pcolls.add(pcoll_id)
+          pcoll_entries.append((
+              receiver.opcounter,
+              _reg_counter(
+                  monitoring_infos.ELEMENT_COUNT_URN, pcollection=pcoll_id),
+              _reg_dist(
+                  monitoring_infos.SAMPLED_BYTE_SIZE_URN, pcollection=pcoll_id),
+          ))
+      if len(op.receivers) == 1 and len(tag_to_pcoll) == 1:
+        pcoll_id = next(iter(tag_to_pcoll.values()))
+        if pcoll_id not in seen_pcolls:
+          pcoll_entries.append((
+              op.receivers[0].opcounter,
+              _reg_counter(
+                  monitoring_infos.ELEMENT_COUNT_URN, pcollection=pcoll_id),
+              _reg_dist(
+                  monitoring_infos.SAMPLED_BYTE_SIZE_URN, pcollection=pcoll_id),
+          ))
+
+      if isinstance(op, DataInputOperation):
+        data_input_entries.append((
+            op,
+            _reg_counter(
+                monitoring_infos.DATA_CHANNEL_READ_INDEX,
+                ptransform=transform_id),
+        ))
+
+      if isinstance(op, operations.SdfProcessSizedElements):
+        comp_sid = short_id_cache.get_short_id(
+            _metrics_pb2.MonitoringInfo(
+                urn=monitoring_infos.WORK_COMPLETED_URN,
+                type=monitoring_infos.PROGRESS_TYPE,
+                labels=monitoring_infos.create_labels(ptransform=transform_id)))
+        rem_sid = short_id_cache.get_short_id(
+            _metrics_pb2.MonitoringInfo(
+                urn=monitoring_infos.WORK_REMAINING_URN,
+                type=monitoring_infos.PROGRESS_TYPE,
+                labels=monitoring_infos.create_labels(ptransform=transform_id)))
+        sdf_entries.append((
+            op,
+            comp_sid,
+            rem_sid,
+            coders.IterableCoder(coders.FloatCoder()).get_impl(),
+        ))
+
+      # User metrics container (per-op cache for key -> (short_id, cell_kind))
+      user_entries.append((transform_id, op.metrics_container, {}))
+
+    scoped_state_cls = statesampler.statesampler_impl.ScopedState
+    use_cython_fill = (
+        _CYTHON_FILL_BUNDLE_MONITORING_DATA is not None and
+        statesampler.FAST_SAMPLER and
+        all(
+            isinstance(e[0], scoped_state_cls) and
+            isinstance(e[1], scoped_state_cls) and
+            isinstance(e[2], scoped_state_cls)
+            for e in exec_entries) and
+        all(
+            isinstance(p[0], opcounters.OperationCounters) and
+            isinstance(
+                p[0].element_counter.accumulator,
+                cy_combiners.SumInt64Accumulator) and
+            isinstance(
+                p[0].mean_byte_counter.accumulator,
+                cy_combiners.DistributionInt64Accumulator)
+            for p in pcoll_entries) and
+        all(
+            isinstance(d[0], operations.FastRunnerIOOperation)
+            for d in data_input_entries))
+
+    return (
+        short_id_cache,
+        tuple(exec_entries),
+        tuple(pcoll_entries),
+        tuple(data_input_entries),
+        sdf_entries,
+        user_entries,
+        fallback_entries,
+        metric_cells.CounterCell,
+        metric_cells.DistributionCell,
+        metric_cells.BoundedTrieCell,
+        metric_cells.GaugeCell,
+        metric_cells.StringSetCell,
+        use_cython_fill,
+    )
+
+  _SMALL_VARINT = tuple(
+      bytes((i, )) if i < 128 else bytes(((i & 0x7f) | 0x80, i >> 7))
+      for i in range(256))
+  _ZERO_VARINT = b'\x00'
+  _EMPTY_DIST = _EMPTY_DIST_PAYLOAD
+  _INT64_MAX = _INT64_MAX
+  _INT64_MIN = _INT64_MIN
+
+  def monitoring_data(
+      self,
+      short_id_cache,
+      out: Optional[MutableMapping[str, bytes]] = None,
+      is_final: bool = True
+  ) -> MutableMapping[str, bytes]:
+    """Fast path returning short_id -> encoded payload bytes without proto churn."""
+    if not is_final:
+      self._progress_reported_in_bundle = True
+    plan = self._monitoring_plan_cache
+    if plan is None or plan[0] is not short_id_cache:
+      with self._monitoring_plan_lock:
+        plan = self._monitoring_plan_cache
+        if plan is None or plan[0] is not short_id_cache:
+          plan = self._build_monitoring_plan(short_id_cache)
+          self._monitoring_data_reported_once = False
+          self._monitoring_plan_cache = plan
+
+    (
+        _,
+        exec_entries,
+        pcoll_entries,
+        data_input_entries,
+        sdf_entries,
+        user_entries,
+        fallback_entries,
+        counter_cell_cls,
+        dist_cell_cls,
+        bounded_trie_cell_cls,
+        gauge_cell_cls,
+        string_set_cell_cls,
+        use_cython_fill,
+    ) = plan
+
+    enc_int = monitoring_infos.encode_int64
+    enc_dist = monitoring_infos.encode_distribution_values
+    enc_gauge = monitoring_infos.encode_gauge_int64
+    enc_strset = monitoring_infos.encode_string_set
+    small_v = self._SMALL_VARINT
+    zero_v = self._ZERO_VARINT
+    empty_d = self._EMPTY_DIST
+    i64_max = self._INT64_MAX
+    i64_min = self._INT64_MIN
+    if out is None:
+      out = {}
+    skip_zeros = self._monitoring_data_reported_once
+    skip_user_zeros = skip_zeros and not self._progress_reported_in_bundle
+
+    if use_cython_fill:
+      _CYTHON_FILL_BUNDLE_MONITORING_DATA(
+          exec_entries,
+          pcoll_entries,
+          data_input_entries,
+          out,
+          small_v,
+          zero_v,
+          empty_d,
+          i64_max,
+          i64_min,
+          enc_int,
+          enc_dist,
+          skip_zeros)
+    else:
+      for (start_st, proc_st, fin_st, s_id, p_id, f_id, t_id) in exec_entries:
+        s_ms = start_st.sampled_msecs_int()
+        p_ms = proc_st.sampled_msecs_int()
+        f_ms = fin_st.sampled_msecs_int()
+        if not (s_ms | p_ms | f_ms):
+          if not skip_zeros:
+            out[s_id] = out[p_id] = out[f_id] = out[t_id] = zero_v
+        else:
+          tot = s_ms + p_ms + f_ms
+          if s_ms or not skip_zeros:
+            out[s_id] = small_v[s_ms] if 0 <= s_ms < 256 else enc_int(s_ms)
+          if p_ms or not skip_zeros:
+            out[p_id] = small_v[p_ms] if 0 <= p_ms < 256 else enc_int(p_ms)
+          if f_ms or not skip_zeros:
+            out[f_id] = small_v[f_ms] if 0 <= f_ms < 256 else enc_int(f_ms)
+          out[t_id] = small_v[tot] if 0 <= tot < 256 else enc_int(tot)
+
+      for opcounter, elem_sid, byte_sid in pcoll_entries:
+        ec = opcounter.element_counter.accumulator.value
+        if ec or not skip_zeros:
+          out[elem_sid] = small_v[ec] if 0 <= ec < 256 else enc_int(ec)
+        mb_acc = opcounter.mean_byte_counter.accumulator
+        cnt_v = mb_acc.count
+        if (cnt_v == 0 and mb_acc.sum == 0 and mb_acc.min == i64_max and
+            mb_acc.max == i64_min):
+          if not skip_zeros:
+            out[byte_sid] = empty_d
+        else:
+          out[byte_sid] = enc_dist(cnt_v, mb_acc.sum, mb_acc.min, mb_acc.max)
+
+      for op, read_idx_sid in data_input_entries:
+        ri = op.index
+        out[read_idx_sid] = small_v[ri] if 0 <= ri < 256 else enc_int(ri)
+
+    for op, comp_sid, rem_sid, prog_coder_impl in sdf_entries:
+      with op.lock:
+        cur_prog = op.current_element_progress()
+        if cur_prog:
+          if cur_prog.completed_work:
+            comp = cur_prog.completed_work
+            rem = cur_prog.remaining_work
+          else:
+            comp = cur_prog.fraction_completed
+            rem = cur_prog.fraction_remaining
+          out[comp_sid] = prog_coder_impl.encode([comp])
+          out[rem_sid] = prog_coder_impl.encode([rem])
+
+    for transform_id, container, key_cache in user_entries:
+      metrics_dict = container.metrics
+      if not metrics_dict:
+        continue
+      items = container._items_snapshot
+      if len(items) != len(metrics_dict):
+        with container.lock:
+          items = tuple(metrics_dict.items())
+          container._items_snapshot = items
+      for key, cell in items:
+        cached = key_cache.get(key)
+        if cached is not None:
+          sid, kind = cached
+          if kind == 1:
+            cv = cell.get_cumulative()
+            if cv or not skip_user_zeros:
+              out[sid] = small_v[cv] if 0 <= cv < 256 else enc_int(cv)
+          elif kind == 2:
+            d = cell.get_cumulative()
+            if (not skip_user_zeros or d.count != 0 or d.sum != 0 or
+                d.min != i64_max or d.max != i64_min):
+              out[sid] = enc_dist(d.count, d.sum, d.min, d.max)
+          elif kind == 3:
+            if not skip_user_zeros or not cell.is_empty():
+              out[sid] = cell.get_serialized_proto()
+          elif kind == 4:
+            g = cell.get_cumulative()
+            out[sid] = enc_gauge(g.timestamp, g.value)
+          elif kind == 5:
+            if not skip_user_zeros or not cell.is_empty():
+              out[sid] = enc_strset(cell.get_cumulative().string_set)
+          elif kind == 0:
+            mi = cell.to_runner_api_monitoring_info(
+                key.metric_name, transform_id)
+            if mi is not None:
+              out[sid] = mi.payload
+        else:
+          mi = cell.to_runner_api_monitoring_info(key.metric_name, transform_id)
+          if mi is None:
+            key_cache[key] = (None, -1)
+          else:
+            sid = short_id_cache.get_short_id(mi)
+            if isinstance(cell, counter_cell_cls):
+              kind = 1
+            elif isinstance(cell, dist_cell_cls):
+              kind = 2
+            elif isinstance(cell, bounded_trie_cell_cls):
+              kind = 3
+            elif isinstance(cell, gauge_cell_cls):
+              kind = 4
+            elif isinstance(cell, string_set_cell_cls):
+              kind = 5
+            else:
+              kind = 0
+            key_cache[key] = (sid, kind)
+            out[sid] = mi.payload
+
+    for transform_id, op, tag_to_pcoll in fallback_entries:
+      for mi in op.monitoring_infos(transform_id, tag_to_pcoll).values():
+        out[short_id_cache.get_short_id(mi)] = mi.payload
+
+    if is_final:
+      self._monitoring_data_reported_once = True
+    return out
 
   def shutdown(self) -> None:
     for op in self.ops.values():
@@ -1572,7 +2262,10 @@ class BeamTransformFactory(object):
     self.data_channel_factory = data_channel_factory
     self.counter_factory = counter_factory
     self.state_sampler = state_sampler
-    self.state_handler = state_handler
+    self._state_handler = state_handler
+    self._uses_state_handler = any(
+        coder.spec.urn == common_urns.coders.STATE_BACKED_ITERABLE.urn
+        for coder in descriptor.coders.values())
     self.context = pipeline_context.PipelineContext(
         descriptor,
         iterable_state_read=lambda token, element_coder_impl:
@@ -1581,6 +2274,11 @@ class BeamTransformFactory(object):
                 runner=beam_fn_api_pb2.StateKey.Runner(key=token)),
             element_coder_impl))
     self.data_sampler = data_sampler
+
+  @property
+  def state_handler(self) -> sdk_worker.CachingStateHandler:
+    self._uses_state_handler = True
+    return self._state_handler
 
   _known_urns: dict[str,
                     tuple[ConstructorFn,

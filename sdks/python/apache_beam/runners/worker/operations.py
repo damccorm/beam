@@ -23,6 +23,7 @@
 # ruff: noqa: UP006
 import collections
 import logging
+import sys
 import threading
 import warnings
 from typing import TYPE_CHECKING
@@ -39,6 +40,7 @@ from typing import Optional
 from typing import Tuple
 
 from apache_beam import coders
+from apache_beam.coders import coder_impl
 from apache_beam.internal import pickler
 from apache_beam.io import iobase
 from apache_beam.metrics import monitoring_infos
@@ -567,7 +569,9 @@ class Operation(object):
 
   def reset(self):
     # type: () -> None
-    self.metrics_container.reset()
+    mc = self.metrics_container
+    if mc.metrics:
+      mc.reset()
 
   def output(self, windowed_value, output_index=0):
     # type: (WindowedValue, int) -> None
@@ -820,6 +824,9 @@ class DoOperation(Operation):
     # See fn_data in dataflow_runner.py
     # TODO: Store all the items from spec?
     self.fn, _, _, _, _ = (pickler.loads(self.spec.serialized_fn))
+    self._has_start_bundle = True
+    self._has_finish_bundle = True
+    self._needs_receiver_flush = True
 
   def _read_side_inputs(self, tags_and_types):
     # type: (...) -> Iterator[apache_sideinputs.SideInputMap]
@@ -930,13 +937,28 @@ class DoOperation(Operation):
           transform_id=self.name_context.transform_id,
           operation_name=self.name_context.metrics_name())
       self.dofn_runner.setup()
+      self._has_start_bundle = self.dofn_runner.has_start_bundle
+      self._has_finish_bundle = self.dofn_runner.has_finish_bundle
+      self._has_bundle_finalization = self.dofn_runner.has_bundle_finalization
+      self._needs_receiver_flush = any(
+          not isinstance(r, SingletonElementConsumerSet) and
+          (not isinstance(r, GeneralPurposeConsumerSet) or
+           r.has_batch_consumers) for r in self.receivers)
 
   def start(self):
     # type: () -> None
+    if self.setup_done and not self._has_start_bundle:
+      if self.data_sampler is not None:
+        ec = self.execution_context
+        for receiver in self.receivers:
+          receiver.execution_context = ec
+      self.dofn_runner.execution_context = self.execution_context
+      return
     with self.scoped_start_state:
       super(DoOperation, self).start()
       self.dofn_runner.execution_context = self.execution_context
-      self.dofn_runner.start()
+      if self._has_start_bundle:
+        self.dofn_runner.start()
 
   def get_batching_preference(self):
     if self.fn._process_batch_defined:
@@ -990,11 +1012,14 @@ class DoOperation(Operation):
 
   def finish(self):
     # type: () -> None
-    super(DoOperation, self).finish()
-    with self.scoped_finish_state:
-      self.dofn_runner.finish()
-      if self.user_state_context:
-        self.user_state_context.commit()
+    if self._needs_receiver_flush:
+      super(DoOperation, self).finish()
+    if self._has_finish_bundle or self.user_state_context:
+      with self.scoped_finish_state:
+        if self._has_finish_bundle:
+          self.dofn_runner.finish()
+        if self.user_state_context:
+          self.user_state_context.commit()
 
   def teardown(self):
     # type: () -> None
@@ -1005,26 +1030,32 @@ class DoOperation(Operation):
 
   def reset(self):
     # type: () -> None
-    super(DoOperation, self).reset()
-    for side_input_map in self.side_input_maps:
-      side_input_map.reset()
+    mc = self.metrics_container
+    if mc.metrics:
+      mc.reset()
+    if self.side_input_maps:
+      for side_input_map in self.side_input_maps:
+        side_input_map.reset()
     if self.user_state_context:
       self.user_state_context.reset()
-    self.dofn_runner.bundle_finalizer_param.reset()
+    if self._has_bundle_finalization:
+      bfp = self.dofn_runner.bundle_finalizer_param
+      if bfp._callbacks:
+        bfp.reset()
 
   def pcollection_count_monitoring_infos(self, tag_to_pcollection_id):
     # type: (Dict[str, str]) -> Dict[FrozenSet, metrics_pb2.MonitoringInfo]
 
     """Returns the element count MonitoringInfo collected by this operation."""
-    infos = super(
-        DoOperation,
-        self).pcollection_count_monitoring_infos(tag_to_pcollection_id)
-
     if self.tagged_receivers:
+      infos = {}
+      seen_pcollections = set()
       for tag, receiver in self.tagged_receivers.items():
-        if str(tag) not in tag_to_pcollection_id:
+        tag_str = str(tag)
+        if tag_str not in tag_to_pcollection_id:
           continue
-        pcollection_id = tag_to_pcollection_id[str(tag)]
+        pcollection_id = tag_to_pcollection_id[tag_str]
+        seen_pcollections.add(pcollection_id)
         mi = monitoring_infos.int64_counter(
             monitoring_infos.ELEMENT_COUNT_URN,
             receiver.opcounter.element_counter.value(),
@@ -1037,7 +1068,15 @@ class DoOperation(Operation):
             DistributionData(sum, count, min, max),
             pcollection=pcollection_id)
         infos[monitoring_infos.to_key(sampled_byte_count)] = sampled_byte_count
-    return infos
+      if (len(self.receivers) == 1 and len(tag_to_pcollection_id) == 1 and
+          next(iter(tag_to_pcollection_id.values())) not in seen_pcollections):
+        infos.update(
+            super(DoOperation, self).pcollection_count_monitoring_infos(
+                tag_to_pcollection_id))
+      return infos
+    return super(
+        DoOperation,
+        self).pcollection_count_monitoring_infos(tag_to_pcollection_id)
 
   def _get_runtime_performance_hints(self):
     fns = pickler.loads(self.spec.serialized_fn)
@@ -1377,6 +1416,125 @@ class FlattenOperation(Operation):
       if self.debug_logging_enabled:
         _LOGGER.debug('Processing [%s] in %s', o, self)
       self.output(o)
+
+
+class FastRunnerIOOperation(Operation):
+  """Cythonized base for DataInputOperation and DataOutputOperation."""
+  def __init__(self, name_context, spec, counter_factory, state_sampler):
+    super().__init__(name_context, spec, counter_factory, state_sampler)
+    self._fast_coder_impl = None
+    self._fast_output_stream = None
+    self._size_flush_threshold = -1
+    self._fast_receiver = None
+    self.index = -1
+    self.stop = sys.maxsize
+    self._split_requested = 0
+    self.splitting_lock = threading.Lock()
+
+  def process(self, windowed_value):
+    # type: (WindowedValue) -> None
+    if (self._fast_output_stream is not None and
+        self._fast_coder_impl is not None):
+      self._fast_coder_impl.encode_to_stream(
+          windowed_value, self._fast_output_stream, True)
+      if self._size_flush_threshold >= 0:
+        if self._fast_output_stream.size() > self._size_flush_threshold:
+          self._fast_output_stream.flush()
+      else:
+        self._fast_output_stream.maybe_flush()
+    else:
+      self.windowed_coder_impl.encode_to_stream(
+          windowed_value, self.output_stream, True)
+      self.output_stream.maybe_flush()
+
+  def _process_encoded_fast(self, encoded_windowed_values):
+    # type: (bytes) -> None
+    input_stream = coder_impl.create_InputStream(encoded_windowed_values)
+    coder = self._fast_coder_impl
+    receiver = self._fast_receiver
+    while input_stream.size() > 0:
+      if self._split_requested:
+        with self.splitting_lock:
+          if self.index == self.stop - 1:
+            return
+          self.index += 1
+      else:
+        if self.index == self.stop - 1:
+          return
+        self.index += 1
+      try:
+        decoded_value = coder.decode_from_stream(input_stream, True)
+      except Exception as exn:
+        coder_str = str(self.windowed_coder)
+        step = self.name_context.step_name
+        raise ValueError(
+            f"Error decoding input stream with coder {coder_str} in step {step}"
+        ) from exn
+      receiver.receive(decoded_value)
+
+
+def fill_bundle_monitoring_data(
+    exec_entries,
+    pcoll_entries,
+    data_input_entries,
+    out,
+    small_v,
+    zero_v,
+    empty_d,
+    i64_max,
+    i64_min,
+    enc_int,
+    enc_dist,
+    skip_zeros):
+  """Cython fast path populating execution, pcollection, and read-index monitoring_data."""
+  n = len(exec_entries)
+  for i in range(n):
+    entry = exec_entries[i]
+    start_st = entry[0]
+    proc_st = entry[1]
+    fin_st = entry[2]
+    s_ms = start_st.sampled_msecs_int()
+    p_ms = proc_st.sampled_msecs_int()
+    f_ms = fin_st.sampled_msecs_int()
+    if (s_ms | p_ms | f_ms) == 0:
+      if not skip_zeros:
+        out[entry[3]] = zero_v
+        out[entry[4]] = zero_v
+        out[entry[5]] = zero_v
+        out[entry[6]] = zero_v
+    else:
+      tot = s_ms + p_ms + f_ms
+      if s_ms or not skip_zeros:
+        out[entry[3]] = small_v[s_ms] if 0 <= s_ms < 256 else enc_int(s_ms)
+      if p_ms or not skip_zeros:
+        out[entry[4]] = small_v[p_ms] if 0 <= p_ms < 256 else enc_int(p_ms)
+      if f_ms or not skip_zeros:
+        out[entry[5]] = small_v[f_ms] if 0 <= f_ms < 256 else enc_int(f_ms)
+      out[entry[6]] = small_v[tot] if 0 <= tot < 256 else enc_int(tot)
+
+  n = len(pcoll_entries)
+  for i in range(n):
+    entry = pcoll_entries[i]
+    opcounter = entry[0]
+    cnt_acc = opcounter.element_counter.accumulator
+    ec = cnt_acc.value
+    if ec or not skip_zeros:
+      out[entry[1]] = small_v[ec] if 0 <= ec < 256 else enc_int(ec)
+    dist_acc = opcounter.mean_byte_counter.accumulator
+    cnt_v = dist_acc.count
+    if (cnt_v == 0 and dist_acc.sum == 0 and dist_acc.min == i64_max and
+        dist_acc.max == i64_min):
+      if not skip_zeros:
+        out[entry[2]] = empty_d
+    else:
+      out[entry[2]] = enc_dist(cnt_v, dist_acc.sum, dist_acc.min, dist_acc.max)
+
+  n = len(data_input_entries)
+  for i in range(n):
+    entry = data_input_entries[i]
+    io_op = entry[0]
+    ri = io_op.index
+    out[entry[1]] = small_v[ri] if 0 <= ri < 256 else enc_int(ri)
 
 
 def create_operation(

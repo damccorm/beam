@@ -814,6 +814,7 @@ class PerWindowInvoker(DoFnInvoker):
         core.DoFn.KeyParam == arg for arg in default_arg_values)
     self.threadsafe_restriction_tracker = None  # type: Optional[ThreadsafeRestrictionTracker]
     self.threadsafe_watermark_estimator = None  # type: Optional[ThreadsafeWatermarkEstimator]
+    self._observing_watermark_estimator = None  # type: Optional[ThreadsafeWatermarkEstimator]
     self.current_windowed_value = None  # type: Optional[WindowedValue]
     self.bundle_finalizer_param = bundle_finalizer_param
     if self.is_splittable:
@@ -912,6 +913,7 @@ class PerWindowInvoker(DoFnInvoker):
           self.stop_window_index = None
           self.threadsafe_restriction_tracker = None
           self.threadsafe_watermark_estimator = None
+          self._observing_watermark_estimator = None
       return residuals
     elif self.has_windowed_inputs and len(windowed_value.windows) != 1:
       for w in windowed_value.windows:
@@ -972,8 +974,11 @@ class PerWindowInvoker(DoFnInvoker):
           return False
       self.threadsafe_restriction_tracker = ThreadsafeRestrictionTracker(
           restriction_tracker)
-      self.threadsafe_watermark_estimator = (
-          ThreadsafeWatermarkEstimator(watermark_estimator))
+      ts_we = ThreadsafeWatermarkEstimator(watermark_estimator)
+      self.threadsafe_watermark_estimator = ts_we
+      # Skip per-element Timestamp construction and lock acquisition in
+      # _OutputProcessor when the SDF uses the default NoOpWatermarkEstimator.
+      self._observing_watermark_estimator = None if ts_we._is_noop else ts_we
 
     restriction_tracker_param = (
         self.signature.process_method.restriction_provider_arg_name)
@@ -1072,7 +1077,7 @@ class PerWindowInvoker(DoFnInvoker):
     self.output_handler.handle_process_outputs(
         windowed_value,
         self.process_method(*args_for_process, **kwargs_for_process),
-        self.threadsafe_watermark_estimator)
+        self._observing_watermark_estimator)
 
     if self.is_splittable:
       assert self.threadsafe_restriction_tracker is not None
@@ -1167,7 +1172,7 @@ class PerWindowInvoker(DoFnInvoker):
         windowed_batch,
         self.process_batch_method(
             *args_for_process_batch, **kwargs_for_process_batch),
-        self.threadsafe_watermark_estimator)
+        self._observing_watermark_estimator)
 
   @staticmethod
   def _try_split(
@@ -1522,6 +1527,16 @@ class DoFnRunner:
         kwargs,
         user_state_context=user_state_context,
         bundle_finalizer_param=self.bundle_finalizer_param)
+    has_bundle_ctx = bool(tuple(do_fn_signature.get_bundle_contexts()))
+    self.has_start_bundle = (
+        has_bundle_ctx or getattr(
+            do_fn_signature.start_bundle_method.method_value, '__func__',
+            None) is not core.DoFn.start_bundle)
+    self.has_finish_bundle = (
+        has_bundle_ctx or getattr(
+            do_fn_signature.finish_bundle_method.method_value, '__func__',
+            None) is not core.DoFn.finish_bundle)
+    self.has_bundle_finalization = do_fn_signature.has_bundle_finalization()
 
   def process(self, windowed_value):
     # type: (WindowedValue) -> Iterable[SplitResultResidual]

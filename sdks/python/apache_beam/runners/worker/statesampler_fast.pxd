@@ -43,6 +43,14 @@ cdef class StateSampler(object):
 
   cdef int32_t current_state_index
 
+  # Per-run state managed by the shared daemon sampling thread.
+  cdef int64_t _last_nsecs
+  cdef int64_t _next_sample_nsecs
+  cdef int64_t _current_period_ns
+  cdef int64_t _latest_transition_count
+  cdef Py_ssize_t _active_index
+  cdef bint _registered
+
   cpdef ScopedState current_state(self)
   cdef inline ScopedState current_state_c(self)
 
@@ -61,6 +69,7 @@ cdef class ScopedState(object):
   cdef int32_t old_state_index
   cdef readonly MetricsContainer metrics_container
 
+  cpdef int64_t sampled_msecs_int(self)
   cpdef __enter__(self)
 
   cpdef __exit__(self, unused_exc_type, unused_exc_value, unused_traceback)

@@ -75,3 +75,4 @@ cdef class BoundedTrieData(object):
   cdef readonly libc.stdint.int64_t _bound
   cdef readonly object _singleton
   cdef readonly _BoundedTrieNode _root
+  cdef object _cached_payload

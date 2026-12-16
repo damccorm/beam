@@ -17,6 +17,9 @@
 
 # cython: overflowcheck=True
 
+cimport cython
+from apache_beam.transforms cimport cy_combiners
+
 cdef class Counter(object):
   cdef readonly object name
   cdef readonly object combine_fn
@@ -28,3 +31,16 @@ cdef class Counter(object):
 cdef class AccumulatorCombineFnCounter(Counter):
   cdef readonly object _fast_add_input
   cdef readonly object _fast_add_input_n
+  cdef readonly object _fast_reset
+
+
+@cython.locals(
+    i=Py_ssize_t,
+    n=Py_ssize_t,
+    c=Counter,
+    acc=object,
+    sum_acc=cy_combiners.SumInt64Accumulator,
+    dist_acc=cy_combiners.DistributionInt64Accumulator,
+    mean_acc=cy_combiners.MeanInt64Accumulator,
+    cnt_acc=cy_combiners.CountAccumulator)
+cpdef _reset_counter_list(tuple counters)

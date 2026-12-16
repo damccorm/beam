@@ -186,6 +186,7 @@ class ThreadsafeWatermarkEstimator(object):
     if not isinstance(watermark_estimator, WatermarkEstimator):
       raise ValueError('Initializing Threadsafe requires a WatermarkEstimator')
     self._watermark_estimator = watermark_estimator
+    self._is_noop = bool(getattr(watermark_estimator, '_is_noop', False))
     self._lock = threading.Lock()
 
   def __getattr__(self, attr):
@@ -215,6 +216,9 @@ class ThreadsafeWatermarkEstimator(object):
       self._watermark_estimator.observe_timestamp(timestamp)
 
 
+_NOOP_WATERMARK_ESTIMATOR_CLS = None
+
+
 class NoOpWatermarkEstimatorProvider(WatermarkEstimatorProvider):
   """A WatermarkEstimatorProvider which creates NoOpWatermarkEstimator for the
   framework.
@@ -223,19 +227,25 @@ class NoOpWatermarkEstimatorProvider(WatermarkEstimatorProvider):
     return None
 
   def create_watermark_estimator(self, estimator_state):
-    from apache_beam.io.iobase import WatermarkEstimator
+    global _NOOP_WATERMARK_ESTIMATOR_CLS
+    cls = _NOOP_WATERMARK_ESTIMATOR_CLS
+    if cls is None:
+      from apache_beam.io.iobase import WatermarkEstimator
 
-    class _NoOpWatermarkEstimator(WatermarkEstimator):
-      """A No-op WatermarkEstimator which is provided for the framework if there
-      is no custom one.
-      """
-      def observe_timestamp(self, timestamp):
-        pass
+      class _NoOpWatermarkEstimator(WatermarkEstimator):
+        """A No-op WatermarkEstimator which is provided for the framework if
+        there is no custom one.
+        """
+        _is_noop = True
 
-      def current_watermark(self):
-        return None
+        def observe_timestamp(self, timestamp):
+          pass
 
-      def get_estimator_state(self):
-        return None
+        def current_watermark(self):
+          return None
 
-    return _NoOpWatermarkEstimator()
+        def get_estimator_state(self):
+          return None
+
+      _NOOP_WATERMARK_ESTIMATOR_CLS = cls = _NoOpWatermarkEstimator
+    return cls()

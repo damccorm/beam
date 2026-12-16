@@ -111,6 +111,7 @@ cdef class PerWindowInvoker(DoFnInvoker):
   cdef bint is_splittable
   cdef object threadsafe_restriction_tracker
   cdef object threadsafe_watermark_estimator
+  cdef object _observing_watermark_estimator
   cdef WindowedValue current_windowed_value
   cdef object restriction
   cdef object watermark_estimator_state
@@ -131,6 +132,9 @@ cdef class DoFnRunner:
   cdef public object bundle_finalizer_param
   cdef str transform_id
   cdef object execution_context
+  cdef readonly bint has_start_bundle
+  cdef readonly bint has_finish_bundle
+  cdef readonly bint has_bundle_finalization
   cpdef process(self, WindowedValue windowed_value)
 
 

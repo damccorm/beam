@@ -179,7 +179,8 @@ class DistributionCell(MetricCell):
 
   def reset(self):
     # type: () -> None
-    self.data = DistributionData.identity_element()
+    if self.data.count:
+      self.data = DistributionData.identity_element()
 
   def reset_to(self, value):
     """Atomically replaces the distribution with a single sample of value.
@@ -321,6 +322,13 @@ class StringSetCell(AbstractMetricCell):
   def _update_locked(self, value):
     self.data.add(value)
 
+  def is_empty(self) -> bool:
+    return not self.data.string_set
+
+  def reset(self):
+    if self.data.string_set:
+      self.data = self.data_class.identity_element()
+
   def to_runner_api_monitoring_info_impl(self, name, transform_id):
     from apache_beam.metrics import monitoring_infos
     return monitoring_infos.user_set_string(
@@ -349,6 +357,21 @@ class BoundedTrieCell(AbstractMetricCell):
 
   def _update_locked(self, value):
     self.data.add(value)
+
+  def is_empty(self) -> bool:
+    d = self.data
+    # Read _singleton before _root: BoundedTrieData.add() assigns _root before
+    # clearing _singleton, so this never transiently observes an empty trie.
+    return d._singleton is None and d._root is None
+
+  def reset(self):
+    d = self.data
+    if d._singleton is not None or d._root is not None:
+      self.data = self.data_class.identity_element()
+
+  def get_serialized_proto(self) -> bytes:
+    with self._lock:
+      return self.data.to_serialized_proto()
 
   def to_runner_api_monitoring_info_impl(self, name, transform_id):
     from apache_beam.metrics import monitoring_infos
@@ -807,6 +830,7 @@ class BoundedTrieData(object):
     self._singleton = singleton
     self._root = root
     self._bound = bound
+    self._cached_payload: Optional[bytes] = None
     assert singleton is None or root is None
 
   def size(self):
@@ -833,6 +857,30 @@ class BoundedTrieData(object):
         bound=self._bound,
         singleton=self._singleton if self._singleton else None,
         root=self._root.to_proto() if self._root else None)
+
+  def to_serialized_proto(self) -> bytes:
+    payload = self._cached_payload
+    if payload is not None:
+      return payload
+    if self._root is None:
+      if self._singleton is None:
+        if self._bound == BoundedTrieData._DEFAULT_BOUND:
+          self._cached_payload = _EMPTY_DEFAULT_BOUND_PROTO_BYTES
+          return _EMPTY_DEFAULT_BOUND_PROTO_BYTES
+      else:
+        cache_key = (self._bound, self._singleton)
+        cached = _SINGLETON_BOUNDED_TRIE_PROTO_CACHE.get(cache_key)
+        if cached is not None:
+          self._cached_payload = cached
+          return cached
+        payload = self.to_proto().SerializeToString()
+        if len(_SINGLETON_BOUNDED_TRIE_PROTO_CACHE) < 256:
+          _SINGLETON_BOUNDED_TRIE_PROTO_CACHE[cache_key] = payload
+        self._cached_payload = payload
+        return payload
+    payload = self.to_proto().SerializeToString()
+    self._cached_payload = payload
+    return payload
 
   @staticmethod
   def from_proto(proto: metrics_pb2.BoundedTrie) -> 'BoundedTrieData':
@@ -879,10 +927,12 @@ class BoundedTrieData(object):
   def add(self, segments):
     if self._root is None and self._singleton is None:
       self._singleton = segments
+      self._cached_payload = None
     elif self._singleton is not None and self._singleton == segments:
       # Optimize for the common case of re-adding the same value.
       return
     else:
+      self._cached_payload = None
       if self._root is None:
         self._root = self.as_trie()
         self._singleton = None
@@ -904,6 +954,7 @@ class BoundedTrieData(object):
       else:
         combined.add(other._singleton)
       self._bound = min(self._bound, other._bound)
+      self._cached_payload = None
       while combined._size > self._bound:
         combined.trim()
       return BoundedTrieData(root=combined)
@@ -917,6 +968,11 @@ class BoundedTrieData(object):
   @staticmethod
   def identity_element() -> "BoundedTrieData":
     return BoundedTrieData()
+
+
+_EMPTY_DEFAULT_BOUND_PROTO_BYTES = metrics_pb2.BoundedTrie(
+    bound=BoundedTrieData._DEFAULT_BOUND).SerializeToString()
+_SINGLETON_BOUNDED_TRIE_PROTO_CACHE: dict[tuple[int, tuple], bytes] = {}
 
 
 class HistogramCell(MetricCell):
@@ -935,7 +991,8 @@ class HistogramCell(MetricCell):
     self.data = HistogramData.identity_element(bucket_type)
 
   def reset(self):
-    self.data = HistogramData.identity_element(self._bucket_type)
+    if self.data.histogram.total_count() > 0:
+      self.data.histogram.clear()
 
   def combine(self, other: 'HistogramCell') -> 'HistogramCell':
     result = HistogramCell(self._bucket_type)

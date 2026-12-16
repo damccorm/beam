@@ -63,13 +63,23 @@ def get_current_instruction_id():
     return None
 
 
-@contextlib.contextmanager
-def instruction_id(id):
-  try:
-    _INSTRUCTION_IDS.instruction_id = id
-    yield
-  finally:
+class _InstructionIdContext(object):
+  """Slotted context manager replacing @contextlib.contextmanager for instruction_id."""
+  __slots__ = ('_id', )
+
+  def __init__(self, id):
+    self._id = id
+
+  def __enter__(self):
+    _INSTRUCTION_IDS.instruction_id = self._id
+
+  def __exit__(self, exc_type, exc_val, exc_tb):
     _INSTRUCTION_IDS.instruction_id = None
+    return False
+
+
+def instruction_id(id):
+  return _InstructionIdContext(id)
 
 
 def for_test():
@@ -107,17 +117,23 @@ class StateSampler(statesampler_impl.StateSampler):
     return self._prefix
 
   def stop(self) -> None:
-    set_current_tracker(None)
-    super().stop()
+    _STATE_SAMPLERS.tracker = None
+    statesampler_impl.StateSampler.stop(self)
 
   def stop_if_still_running(self) -> None:
     if self.started and not self.finished:
-      self.stop()
+      _STATE_SAMPLERS.tracker = None
+      statesampler_impl.StateSampler.stop(self)
 
   def start(self) -> None:
-    self.tracked_thread = threading.current_thread()
-    set_current_tracker(self)
-    super().start()
+    try:
+      self.tracked_thread = _STATE_SAMPLERS.thread
+    except AttributeError:
+      t = threading.current_thread()
+      _STATE_SAMPLERS.thread = t
+      self.tracked_thread = t
+    _STATE_SAMPLERS.tracker = self
+    statesampler_impl.StateSampler.start(self)
     self.started = True
 
   def get_info(self) -> StateSamplerInfo:

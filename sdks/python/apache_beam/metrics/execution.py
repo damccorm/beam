@@ -256,6 +256,7 @@ class MetricsContainer(object):
     self.step_name = step_name
     self.lock = threading.Lock()
     self.metrics = {}  # type: Dict[_TypedMetricName, MetricCell]
+    self._items_snapshot = ()
 
   def get_counter(self, metric_name):
     # type: (MetricName) -> CounterCell
@@ -289,7 +290,10 @@ class MetricsContainer(object):
     cell = self.metrics.get(typed_metric_name, None)
     if cell is None:
       with self.lock:
-        cell = self.metrics[typed_metric_name] = typed_metric_name.cell_type()
+        cell = self.metrics.get(typed_metric_name, None)
+        if cell is None:
+          cell = self.metrics[typed_metric_name] = typed_metric_name.cell_type()
+          self._items_snapshot = tuple(self.metrics.items())
     return cell
 
   def get_cumulative(self):

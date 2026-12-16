@@ -27,5 +27,6 @@ cdef class ByteLimitedQueue(object):
   cdef readonly list _condition_pool
   cdef readonly object _queue
   cdef readonly Py_ssize_t _blocked_bytes
+  cdef Py_ssize_t _waiting_readers
 
   cpdef bint _can_fit(self, Py_ssize_t item_bytes) except -1

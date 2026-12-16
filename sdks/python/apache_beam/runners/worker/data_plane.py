@@ -453,10 +453,42 @@ class InMemoryDataChannel(DataChannel):
     pass
 
 
+class _DataOutputCallbacks(object):
+  """Slotted callbacks for _GrpcDataChannel.output_stream to avoid per-bundle closures."""
+  __slots__ = ('_channel', '_instruction_id', '_transform_id')
+
+  def __init__(self, channel, instruction_id, transform_id):
+    self._channel = channel
+    self._instruction_id = instruction_id
+    self._transform_id = transform_id
+
+  def add_to_send_queue(self, data):
+    if data:
+      self._channel._enqueue_to_send(
+          beam_fn_api_pb2.Elements.Data(
+              instruction_id=self._instruction_id,
+              transform_id=self._transform_id,
+              data=data))
+
+  def close_callback(self, data):
+    if data:
+      self._channel._enqueue_to_send(
+          beam_fn_api_pb2.Elements.Data(
+              instruction_id=self._instruction_id,
+              transform_id=self._transform_id,
+              data=data))
+    self._channel._enqueue_to_send(
+        beam_fn_api_pb2.Elements.Data(
+            instruction_id=self._instruction_id,
+            transform_id=self._transform_id,
+            is_last=True))
+
+
 class _GrpcDataChannel(DataChannel):
   """Base class for implementing a BeamFnData-based DataChannel."""
 
   _WRITES_FINISHED = beam_fn_api_pb2.Elements.Data()
+  _MAX_POOLED_QUEUES = 64
 
   def __init__(self, data_buffer_time_limit_ms=0):
     # type: (int) -> None
@@ -473,11 +505,8 @@ class _GrpcDataChannel(DataChannel):
     )  # type: ByteLimitedQueue[DataOrTimers]
     self._send_forwarder = None  # type: Optional[threading.Thread]
     self._start_send_forwarder()
-    self._received = collections.defaultdict(
-        lambda: ByteLimitedQueue(
-            maxsize=_DEFAULT_RECEIVE_QUEUE_MAX_ELEMENTS, maxbytes=
-            _DEFAULT_SEND_QUEUE_MAX_BYTES)
-    )  # type: DefaultDict[str, ByteLimitedQueue[DataOrTimers]]
+    self._queue_pool = []  # type: list[ByteLimitedQueue[DataOrTimers]]
+    self._received = {}  # type: dict[str, ByteLimitedQueue[DataOrTimers]]
 
     # Keep a cache of completed instructions. Data for completed instructions
     # must be discarded. See input_elements() and _clean_receiving_queue().
@@ -541,10 +570,19 @@ class _GrpcDataChannel(DataChannel):
     with self._receive_lock:
       if instruction_id in self._cleaned_instruction_ids:
         return None
-      return self._received[instruction_id]
+      q = self._received.get(instruction_id)
+      if q is None:
+        if self._queue_pool:
+          q = self._queue_pool.pop()
+        else:
+          q = ByteLimitedQueue(
+              maxsize=_DEFAULT_RECEIVE_QUEUE_MAX_ELEMENTS,
+              maxbytes=_DEFAULT_SEND_QUEUE_MAX_BYTES)
+        self._received[instruction_id] = q
+      return q
 
-  def _clean_receiving_queue(self, instruction_id):
-    # type: (str) -> None
+  def _clean_receiving_queue(self, instruction_id, recycle=False):
+    # type: (str, bool) -> None
 
     """
     Removes the queue and adds the instruction_id to the cleaned-up list. The
@@ -555,7 +593,11 @@ class _GrpcDataChannel(DataChannel):
       # we mark an instruction as 'cleaned up' when creating
       # a bundle processor failed, e.g. due to a flake in DoFn.setup().
       # We want to mark an instruction as cleaned up regardless.
-      self._received.pop(instruction_id, None)
+      q = self._received.pop(instruction_id, None)
+      if (recycle and q is not None and
+          len(self._queue_pool) < self._MAX_POOLED_QUEUES and
+          not q._queue and q._byte_size == 0 and not q._waiting_writers):
+        self._queue_pool.append(q)
       self._cleaned_instruction_ids[instruction_id] = True
       while len(self._cleaned_instruction_ids) > _MAX_CLEANED_INSTRUCTIONS:
         self._cleaned_instruction_ids.popitem(last=False)
@@ -580,78 +622,119 @@ class _GrpcDataChannel(DataChannel):
     received = self._receiving_queue(instruction_id)
     if received is None:
       raise RuntimeError('Instruction cleaned up already %s' % instruction_id)
-    done_inputs = set()  # type: Set[Union[str, Tuple[str, str]]]
-    abort_callback = abort_callback or (lambda: False)
     log_interval_sec = 5 * 60
+    data_cls = beam_fn_api_pb2.Elements.Data
+    timers_cls = beam_fn_api_pb2.Elements.Timers
+    completed_cleanly = False
     try:
-      start_time = time.time()
-      next_waiting_log_time = start_time + log_interval_sec
-      while len(done_inputs) < len(expected_inputs):
-        try:
-          element = received.get(timeout=1)
-        except queue.Empty:
-          if self._closed:
-            raise RuntimeError(
-                'Channel closed prematurely.') from self._exception
-          if abort_callback():
-            return
-          if self._exception:
-            raise self._exception from None
-          current_time = time.time()
-          if next_waiting_log_time <= current_time:
-            # If at the same time another instruction is waiting on input queue
-            # to become available, it is a sign of inefficiency in data plane.
-            _LOGGER.info(
-                'Detected input queue delay longer than %s seconds. '
-                'Waiting to receive elements in input queue '
-                'for instruction: %s for %.2f seconds.',
-                log_interval_sec,
-                instruction_id,
-                current_time - start_time)
-            next_waiting_log_time = current_time + log_interval_sec
-        else:
-          start_time = time.time()
-          next_waiting_log_time = start_time + log_interval_sec
-          if isinstance(element, beam_fn_api_pb2.Elements.Timers):
-            if element.is_last:
-              done_inputs.add((element.transform_id, element.timer_family_id))
-            if element.timers or not element.is_last:
-              yield element
-          elif isinstance(element, beam_fn_api_pb2.Elements.Data):
-            if element.is_last:
-              done_inputs.add(element.transform_id)
-            else:
-              assert element.transform_id not in done_inputs
-            if element.data or not element.is_last:
-              yield element
+      if len(expected_inputs) == 1:
+        start_time = None
+        next_waiting_log_time = 0.0
+        while True:
+          try:
+            element = received.get(timeout=1)
+          except queue.Empty:
+            if self._closed:
+              raise RuntimeError(
+                  'Channel closed prematurely.') from self._exception
+            if abort_callback is not None and abort_callback():
+              return
+            if self._exception:
+              raise self._exception from None
+            current_time = time.time()
+            if start_time is None:
+              start_time = current_time - 1.0
+              next_waiting_log_time = start_time + log_interval_sec
+            if next_waiting_log_time <= current_time:
+              _LOGGER.info(
+                  'Detected input queue delay longer than %s seconds. '
+                  'Waiting to receive elements in input queue '
+                  'for instruction: %s for %.2f seconds.',
+                  log_interval_sec,
+                  instruction_id,
+                  current_time - start_time)
+              next_waiting_log_time = current_time + log_interval_sec
           else:
-            raise ValueError('Unexpected input element type %s' % type(element))
+            start_time = None
+            elem_type = type(element)
+            if elem_type is data_cls or isinstance(element, data_cls):
+              if element.is_last:
+                if element.data:
+                  yield element
+                completed_cleanly = True
+                break
+              yield element
+            elif elem_type is timers_cls or isinstance(element, timers_cls):
+              if element.is_last:
+                if element.timers:
+                  yield element
+                completed_cleanly = True
+                break
+              yield element
+            else:
+              raise ValueError(
+                  'Unexpected input element type %s' % type(element))
+      else:
+        done_inputs = set()  # type: Set[Union[str, Tuple[str, str]]]
+        n_expected = len(expected_inputs)
+        start_time = None
+        next_waiting_log_time = 0.0
+        while len(done_inputs) < n_expected:
+          try:
+            element = received.get(timeout=1)
+          except queue.Empty:
+            if self._closed:
+              raise RuntimeError(
+                  'Channel closed prematurely.') from self._exception
+            if abort_callback is not None and abort_callback():
+              return
+            if self._exception:
+              raise self._exception from None
+            current_time = time.time()
+            if start_time is None:
+              start_time = current_time - 1.0
+              next_waiting_log_time = start_time + log_interval_sec
+            if next_waiting_log_time <= current_time:
+              # If at the same time another instruction is waiting on input queue
+              # to become available, it is a sign of inefficiency in data plane.
+              _LOGGER.info(
+                  'Detected input queue delay longer than %s seconds. '
+                  'Waiting to receive elements in input queue '
+                  'for instruction: %s for %.2f seconds.',
+                  log_interval_sec,
+                  instruction_id,
+                  current_time - start_time)
+              next_waiting_log_time = current_time + log_interval_sec
+          else:
+            start_time = None
+            elem_type = type(element)
+            if elem_type is data_cls or isinstance(element, data_cls):
+              if element.is_last:
+                done_inputs.add(element.transform_id)
+              else:
+                assert element.transform_id not in done_inputs
+              if element.data or not element.is_last:
+                yield element
+            elif elem_type is timers_cls or isinstance(element, timers_cls):
+              if element.is_last:
+                done_inputs.add((element.transform_id, element.timer_family_id))
+              if element.timers or not element.is_last:
+                yield element
+            else:
+              raise ValueError(
+                  'Unexpected input element type %s' % type(element))
+        completed_cleanly = True
     finally:
       # Instruction_ids are not reusable so Clean queue once we are done with
       #  an instruction_id
-      self._clean_receiving_queue(instruction_id)
+      self._clean_receiving_queue(instruction_id, recycle=completed_cleanly)
 
   def output_stream(self, instruction_id, transform_id):
     # type: (str, str) -> ClosableOutputStream
-    def add_to_send_queue(data):
-      # type: (bytes) -> None
-      if data:
-        elem = beam_fn_api_pb2.Elements.Data(
-            instruction_id=instruction_id, transform_id=transform_id, data=data)
-        self._enqueue_to_send(elem)
-
-    def close_callback(data):
-      # type: (bytes) -> None
-      add_to_send_queue(data)
-      # End of stream marker.
-      elem = beam_fn_api_pb2.Elements.Data(
-          instruction_id=instruction_id,
-          transform_id=transform_id,
-          is_last=True)
-      self._enqueue_to_send(elem)
-
+    cbs = _DataOutputCallbacks(self, instruction_id, transform_id)
     return ClosableOutputStream.create(
-        close_callback, add_to_send_queue, self._data_buffer_time_limit_ms)
+        cbs.close_callback, cbs.add_to_send_queue,
+        self._data_buffer_time_limit_ms)
 
   def output_timer_stream(
       self,
@@ -687,36 +770,53 @@ class _GrpcDataChannel(DataChannel):
   def _write_outputs(self):
     # type: () -> Iterator[beam_fn_api_pb2.Elements]
     stream_done = False
+    data_cls = beam_fn_api_pb2.Elements.Data
+    timers_cls = beam_fn_api_pb2.Elements.Timers
+    elements_cls = beam_fn_api_pb2.Elements
+    writes_finished = self._WRITES_FINISHED
+    to_send = self._to_send
+    flush_threshold = _DEFAULT_SIZE_FLUSH_THRESHOLD
     while not stream_done:
-      streams = [self._to_send.get()]
+      first = to_send.get()
+      streams = [first]
+      has_non_data = type(first) is not data_cls
       try:
         # Coalesce up to 100 other items.
-        total_size_bytes = streams[0].ByteSize()
-        while (total_size_bytes < _DEFAULT_SIZE_FLUSH_THRESHOLD and
-               len(streams) <= 100):
-          data_or_timer = self._to_send.get_nowait()
-          total_size_bytes += data_or_timer.ByteSize()
+        total_size_bytes = (
+            len(first.data) if not has_non_data else first.ByteSize())
+        while total_size_bytes < flush_threshold and len(streams) <= 100:
+          data_or_timer = to_send.get_nowait()
+          if type(data_or_timer) is data_cls:
+            total_size_bytes += len(data_or_timer.data)
+          else:
+            has_non_data = True
+            total_size_bytes += data_or_timer.ByteSize()
           streams.append(data_or_timer)
       except queue.Empty:
         pass
-      if streams[-1] is self._WRITES_FINISHED:
+      if streams[-1] is writes_finished:
         stream_done = True
         streams.pop()
       if streams:
-        data_stream = []
-        timer_stream = []
-        for stream in streams:
-          if isinstance(stream, beam_fn_api_pb2.Elements.Timers):
-            timer_stream.append(stream)
-          elif isinstance(stream, beam_fn_api_pb2.Elements.Data):
-            data_stream.append(stream)
-          else:
-            raise ValueError('Unexpected output element type %s' % type(stream))
-        yield beam_fn_api_pb2.Elements(data=data_stream, timers=timer_stream)
+        if not has_non_data:
+          yield elements_cls(data=streams)
+        else:
+          data_stream = []
+          timer_stream = []
+          for stream in streams:
+            if type(stream) is data_cls or isinstance(stream, data_cls):
+              data_stream.append(stream)
+            elif type(stream) is timers_cls or isinstance(stream, timers_cls):
+              timer_stream.append(stream)
+            else:
+              raise ValueError(
+                  'Unexpected output element type %s' % type(stream))
+          yield elements_cls(data=data_stream, timers=timer_stream)
 
   def _get_element_size_bytes(self, element):
     # type: (Union[beam_fn_api_pb2.Elements.Data, beam_fn_api_pb2.Elements.Timers]) -> int
-    if isinstance(element, beam_fn_api_pb2.Elements.Data):
+    if type(element) is beam_fn_api_pb2.Elements.Data or isinstance(
+        element, beam_fn_api_pb2.Elements.Data):
       return len(element.data)
     elif isinstance(element, beam_fn_api_pb2.Elements.Timers):
       return len(element.timers)
@@ -728,16 +828,16 @@ class _GrpcDataChannel(DataChannel):
 
     next_discard_log_time = 0  # type: float
 
-    def _put_queue(instruction_id, element):
-      # type: (str, Union[beam_fn_api_pb2.Elements.Data, beam_fn_api_pb2.Elements.Timers]) -> None
+    def _put_queue(instruction_id, element, size_bytes):
+      # type: (str, Union[beam_fn_api_pb2.Elements.Data, beam_fn_api_pb2.Elements.Timers], int) -> None
 
       """
       Puts element to the queue of the instruction_id, or discards it if the
       instruction_id is already cleaned up.
       """
       nonlocal next_discard_log_time
-      start_time = time.time()
-      next_waiting_log_time = start_time + 300
+      start_time = None
+      next_waiting_log_time = 0.0
       while True:
         input_queue = self._receiving_queue(instruction_id)
         if input_queue is None:
@@ -749,11 +849,13 @@ class _GrpcDataChannel(DataChannel):
             next_discard_log_time = current_time + 10
           return
         try:
-          input_queue.put(
-              element, self._get_element_size_bytes(element), timeout=1)
+          input_queue.put(element, size_bytes, timeout=1)
           return
         except queue.Full:
           current_time = time.time()
+          if start_time is None:
+            start_time = current_time - 1.0
+            next_waiting_log_time = start_time + 300
           if next_waiting_log_time <= current_time:
             # Log every 5 mins in each _put_queue call
             _LOGGER.info(
@@ -764,10 +866,11 @@ class _GrpcDataChannel(DataChannel):
 
     try:
       for elements in elements_iterator:
-        for timer in elements.timers:
-          _put_queue(timer.instruction_id, timer)
+        if elements.timers:
+          for timer in elements.timers:
+            _put_queue(timer.instruction_id, timer, len(timer.timers))
         for data in elements.data:
-          _put_queue(data.instruction_id, data)
+          _put_queue(data.instruction_id, data, len(data.data))
     except Exception as e:
       if not self._closed:
         _LOGGER.exception('Failed to read inputs in the data plane.')

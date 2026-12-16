@@ -330,6 +330,19 @@ def main(argv=None):
   p = beam.Pipeline(options=options)
   bid = known_args.benchmark_id.upper()
 
+  def _kafka_consumer_cfg(bootstrap: str) -> Dict[str, str]:
+    cfg = {'bootstrap.servers': bootstrap}
+    if '.managedkafka.' in bootstrap:
+      cfg.update({
+          'security.protocol': 'SASL_SSL',
+          'sasl.mechanism': 'OAUTHBEARER',
+          'sasl.login.callback.handler.class':
+              'com.google.cloud.hosted.kafka.auth.GcpLoginCallbackHandler',
+          'sasl.jaas.config':
+              'org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required;',
+      })
+    return cfg
+
   if bid == 'S1-I7':
     inp = (
         p
@@ -344,7 +357,7 @@ def main(argv=None):
     inp = (
         p
         | 'S1/ReadKafkaXlang' >> ReadFromKafka(
-            consumer_config={'bootstrap.servers': known_args.kafka_bootstrap_servers},
+            consumer_config=_kafka_consumer_cfg(known_args.kafka_bootstrap_servers),
             topics=[known_args.kafka_input_topic])
         | 'S1/Parse' >> beam.Map(lambda kv: common.parse_json_or_csv(kv[1].decode('utf-8', errors='replace'))))
     rows = apply_s1_passthrough(inp) | 'S1/ToBeamRow' >> beam.Map(common.dict_to_row).with_output_types(common.BenchmarkRow)
@@ -372,7 +385,7 @@ def main(argv=None):
     inp = (
         p
         | 'S8/ReadKafkaXlang' >> ReadFromKafka(
-            consumer_config={'bootstrap.servers': known_args.kafka_bootstrap_servers},
+            consumer_config=_kafka_consumer_cfg(known_args.kafka_bootstrap_servers),
             topics=[known_args.kafka_input_topic])
         | 'S8/Parse' >> beam.Map(lambda kv: common.parse_json_or_csv(kv[1].decode('utf-8', errors='replace'))))
     lookup = _build_periodic_lookup_side_input(

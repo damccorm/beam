@@ -93,14 +93,16 @@ public final class StreamingSourceFactory {
 
   public static PCollection<Row> readKafka(
       Pipeline p, String bootstrapServers, String topic, String name) {
-    return p.apply(
-            name + "/KafkaRead",
-            KafkaIO.<String, byte[]>read()
-                .withBootstrapServers(bootstrapServers)
-                .withTopic(topic)
-                .withKeyDeserializer(StringDeserializer.class)
-                .withValueDeserializer(ByteArrayDeserializer.class)
-                .withoutMetadata())
+    KafkaIO.Read<String, byte[]> read =
+        KafkaIO.<String, byte[]>read()
+            .withBootstrapServers(bootstrapServers)
+            .withTopic(topic)
+            .withKeyDeserializer(StringDeserializer.class)
+            .withValueDeserializer(ByteArrayDeserializer.class);
+    if (bootstrapServers != null && bootstrapServers.contains(".managedkafka.")) {
+      read = read.withGCPApplicationDefaultCredentials();
+    }
+    return p.apply(name + "/KafkaRead", read.withoutMetadata())
         .apply(name + "/KafkaToRow", ParDo.of(new KafkaRecordToRowFn()))
         .setCoder(RowCoder.of(BenchmarkRecord.BEAM_SCHEMA));
   }

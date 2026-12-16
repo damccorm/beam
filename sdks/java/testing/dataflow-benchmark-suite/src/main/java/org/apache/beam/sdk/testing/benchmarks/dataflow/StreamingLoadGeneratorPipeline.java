@@ -147,25 +147,31 @@ public final class StreamingLoadGeneratorPipeline {
                 "LoadGen/PublishPubsub", PubsubIO.writeMessages().to(opts.getPubsubOutputTopic()));
         break;
       case "kafka":
-        events
-            .apply(
-                "LoadGen/ToKafkaRecord",
-                ParDo.of(
-                    new DoFn<Row, KV<String, byte[]>>() {
-                      @ProcessElement
-                      public void processElement(
-                          @Element Row r, OutputReceiver<KV<String, byte[]>> out) {
-                        out.output(KV.of(r.getString("record_key"), BenchmarkRecord.toBytes(r)));
-                      }
-                    }))
-            .apply(
-                "LoadGen/PublishKafka",
-                KafkaIO.<String, byte[]>write()
-                    .withBootstrapServers(opts.getKafkaBootstrapServers())
-                    .withTopic(opts.getKafkaOutputTopic())
-                    .withKeySerializer(StringSerializer.class)
-                    .withValueSerializer(ByteArraySerializer.class));
-        break;
+        {
+          String bootstrap = opts.getKafkaBootstrapServers();
+          KafkaIO.Write<String, byte[]> kafkaWrite =
+              KafkaIO.<String, byte[]>write()
+                  .withBootstrapServers(bootstrap)
+                  .withTopic(opts.getKafkaOutputTopic())
+                  .withKeySerializer(StringSerializer.class)
+                  .withValueSerializer(ByteArraySerializer.class);
+          if (bootstrap != null && bootstrap.contains(".managedkafka.")) {
+            kafkaWrite = kafkaWrite.withGCPApplicationDefaultCredentials();
+          }
+          events
+              .apply(
+                  "LoadGen/ToKafkaRecord",
+                  ParDo.of(
+                      new DoFn<Row, KV<String, byte[]>>() {
+                        @ProcessElement
+                        public void processElement(
+                            @Element Row r, OutputReceiver<KV<String, byte[]>> out) {
+                          out.output(KV.of(r.getString("record_key"), BenchmarkRecord.toBytes(r)));
+                        }
+                      }))
+              .apply("LoadGen/PublishKafka", kafkaWrite);
+          break;
+        }
       case "gcs_files":
         // Drop uncompressed JSONL micro-batch files into the watched GCS prefix
         events.apply(

@@ -37,32 +37,32 @@ class RunnerDryRunTest(unittest.TestCase):
     self.assertEqual(rc, 0)
 
   def test_dry_run_all_102_benchmarks(self):
-    with tempfile.TemporaryDirectory() as tmpdir:
-      out_dir = os.path.join(tmpdir, 'out')
-      rc = runner.main([
-          '--sha-a', '1111111111111111',
-          '--sha-b', '2222222222222222',
-          '--project', 'apache-beam-testing',
-          '--gcs-bucket', 'gs://unit-test-bucket',
-          '--output-dir', out_dir,
-          '--provision-fixtures',
-          '--scale', 'small',
-          '--dry-run',
-      ])
-      self.assertEqual(rc, 0)
-      plan_path = os.path.join(out_dir, 'dry_run_plan.json')
-      self.assertTrue(os.path.exists(plan_path))
-      with open(plan_path, 'r', encoding='utf-8') as f:
-        plan = json.load(f)
-      self.assertEqual(plan['total_benchmarks'], 102)
-      # 101 single-job benchmarks + B1-I6 10-job wave = 111 job pairs
-      self.assertEqual(plan['total_job_pairs'], 111)
-      ids = {entry['benchmark_id'] for entry in plan['plan']}
-      self.assertEqual(len(ids), 102)
-      for entry in plan['plan']:
-        self.assertTrue(entry['command_a'])
-        self.assertTrue(entry['command_b'])
-        self.assertNotEqual(entry['job_name_a'], entry['job_name_b'])
+    for scale, expected_pairs in (('full', 111), ('small', 103)):
+      with tempfile.TemporaryDirectory() as tmpdir:
+        out_dir = os.path.join(tmpdir, 'out')
+        rc = runner.main([
+            '--sha-a', '1111111111111111',
+            '--sha-b', '2222222222222222',
+            '--project', 'apache-beam-testing',
+            '--gcs-bucket', 'gs://unit-test-bucket',
+            '--output-dir', out_dir,
+            '--provision-fixtures',
+            '--scale', scale,
+            '--dry-run',
+        ])
+        self.assertEqual(rc, 0)
+        plan_path = os.path.join(out_dir, 'dry_run_plan.json')
+        self.assertTrue(os.path.exists(plan_path))
+        with open(plan_path, 'r', encoding='utf-8') as f:
+          plan = json.load(f)
+        self.assertEqual(plan['total_benchmarks'], 102)
+        self.assertEqual(plan['total_job_pairs'], expected_pairs)
+        ids = {entry['benchmark_id'] for entry in plan['plan']}
+        self.assertEqual(len(ids), 102)
+        for entry in plan['plan']:
+          self.assertTrue(entry['command_a'])
+          self.assertTrue(entry['command_b'])
+          self.assertNotEqual(entry['job_name_a'], entry['job_name_b'])
 
 
 if __name__ == '__main__':

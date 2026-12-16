@@ -252,19 +252,24 @@ public final class StreamingSinkFactory {
   }
 
   public static void writeKafkaEos(PCollection<Row> rows, BenchmarkOptions opts, String name) {
+    String bootstrap = opts.getKafkaBootstrapServers();
+    KafkaIO.Write<String, byte[]> write =
+        KafkaIO.<String, byte[]>write()
+            .withBootstrapServers(bootstrap)
+            .withTopic(opts.getKafkaOutputTopic())
+            .withKeySerializer(StringSerializer.class)
+            .withValueSerializer(ByteArraySerializer.class);
+    if (bootstrap != null && bootstrap.contains(".managedkafka.")) {
+      write = write.withGCPApplicationDefaultCredentials();
+    } else {
+      write = write.withEOS(64, "eos-sink");
+    }
     rows.apply(
             name + "/ToKafkaKv",
             MapElements.into(
                     TypeDescriptors.kvs(TypeDescriptors.strings(), TypeDescriptor.of(byte[].class)))
                 .via(r -> KV.of(r.getString("record_key"), BenchmarkRecord.toBytes(r))))
-        .apply(
-            name + "/KafkaEosWrite",
-            KafkaIO.<String, byte[]>write()
-                .withBootstrapServers(opts.getKafkaBootstrapServers())
-                .withTopic(opts.getKafkaOutputTopic())
-                .withKeySerializer(StringSerializer.class)
-                .withValueSerializer(ByteArraySerializer.class)
-                .withEOS(64, "eos-sink"));
+        .apply(name + "/KafkaEosWrite", write);
   }
 
   public static void writeStreamingIceberg(

@@ -57,7 +57,9 @@ class BuiltShaArtifacts:
   python_venv_bin: Optional[str] = None
   python_sdist_path: Optional[str] = None
   python_container_image: Optional[str] = None
+  python_arm64_container_image: Optional[str] = None
   xlang_gcp_expansion_jar: Optional[str] = None
+  xlang_io_expansion_jar: Optional[str] = None
 
 
 def resolve_commit_sha(repo_root: str, ref: str) -> str:
@@ -89,6 +91,20 @@ def _overlay_java_benchmark_module(harness_repo_root: str, worktree_dir: str) ->
       f.write(f'\n{include_line}\n')
 
 
+def _container_image_exists(image: str) -> bool:
+  proc = subprocess.run(
+      ['gcloud', 'container', 'images', 'describe', image, '--quiet'],
+      capture_output=True,
+      text=True,
+  )
+  return proc.returncode == 0
+
+
+def _docker_supports_arm64() -> bool:
+  proc = subprocess.run(['docker', 'buildx', 'ls'], capture_output=True, text=True)
+  return proc.returncode == 0 and 'linux/arm64' in (proc.stdout or '')
+
+
 def build_artifacts_for_sha(
     *,
     harness_repo_root: str,
@@ -101,7 +117,9 @@ def build_artifacts_for_sha(
     java_container_override: Optional[str] = None,
     java_arm64_container_override: Optional[str] = None,
     python_container_override: Optional[str] = None,
+    python_arm64_container_override: Optional[str] = None,
     skip_container_build: bool = False,
+    reuse_containers: bool = True,
     dry_run: bool = False,
 ) -> BuiltShaArtifacts:
   """Creates an isolated worktree at `sha` and builds all Java/Python artifacts needed by `specs`."""
@@ -113,13 +131,20 @@ def build_artifacts_for_sha(
   needs_java_v1 = any(s.sdk == SdkKind.JAVA and s.runner_mode == RunnerMode.RUNNER_V1 for s in specs)
   needs_java_arm64 = any(s.sdk == SdkKind.JAVA and s.worker_pool.is_arm64 for s in specs)
   needs_python = any(s.sdk in (SdkKind.PYTHON, SdkKind.PYTHON_XLANG_JAVA) for s in specs)
+  needs_python_arm64 = any(
+      s.sdk in (SdkKind.PYTHON, SdkKind.PYTHON_XLANG_JAVA) and s.worker_pool.is_arm64
+      for s in specs)
   needs_xlang = any(s.sdk == SdkKind.PYTHON_XLANG_JAVA for s in specs)
 
-  java_tag = f'bench-{short_sha}'
+  img_tag = f'bench-{short_sha}'
   java_image = java_container_override or (
-      f'{docker_repo_root}/beam_java17_sdk:{java_tag}' if needs_java else None)
+      f'{docker_repo_root}/beam_java17_sdk:{img_tag}' if (needs_java or needs_xlang) else None)
   java_arm64_image = java_arm64_container_override or (
-      f'{docker_repo_root}/beam_java17_sdk:{java_tag}-arm64' if needs_java_arm64 else None)
+      f'{docker_repo_root}/beam_java17_sdk:{img_tag}-arm64' if needs_java_arm64 else None)
+  python_image = python_container_override or (
+      f'{docker_repo_root}/beam_python3.11_sdk:{img_tag}' if needs_python else None)
+  python_arm64_image = python_arm64_container_override or (
+      f'{docker_repo_root}/beam_python3.11_sdk:{img_tag}-arm64' if needs_python_arm64 else None)
 
   artifacts = BuiltShaArtifacts(
       sha=full_sha,
@@ -127,7 +152,8 @@ def build_artifacts_for_sha(
       worktree_dir=wt_dir,
       java_container_image=java_image,
       java_arm64_container_image=java_arm64_image,
-      python_container_image=python_container_override,
+      python_container_image=python_image,
+      python_arm64_container_image=python_arm64_image,
   )
 
   if dry_run:
@@ -157,11 +183,15 @@ def build_artifacts_for_sha(
       gradle_tasks.append(':runners:google-cloud-dataflow-java:worker:shadowJar')
     if needs_xlang:
       gradle_tasks.append(':sdks:java:io:google-cloud-platform:expansion-service:shadowJar')
+      gradle_tasks.append(':sdks:java:io:expansion-service:shadowJar')
     _run_cmd([gradlew, '--no-daemon'] + gradle_tasks, cwd=wt_dir, env=env)
 
     if needs_java_v1:
       jars = glob.glob(
           os.path.join(wt_dir, 'runners/google-cloud-dataflow-java/worker/build/libs/*shadow*.jar'))
+      if not jars:
+        jars = glob.glob(
+            os.path.join(wt_dir, 'runners/google-cloud-dataflow-java/worker/build/libs/*legacy-worker*.jar'))
       if jars:
         artifacts.java_worker_jar = jars[0]
 
@@ -171,36 +201,54 @@ def build_artifacts_for_sha(
               wt_dir, 'sdks/java/io/google-cloud-platform/expansion-service/build/libs/*shadow*.jar'))
       if exp_jars:
         artifacts.xlang_gcp_expansion_jar = exp_jars[0]
+      io_exp_jars = glob.glob(
+          os.path.join(wt_dir, 'sdks/java/io/expansion-service/build/libs/*shadow*.jar'))
+      if io_exp_jars:
+        artifacts.xlang_io_expansion_jar = io_exp_jars[0]
 
-    if needs_java and not skip_container_build and not java_container_override:
-      _run_cmd(
-          [
-              gradlew,
-              '--no-daemon',
-              ':sdks:java:container:java17:dockerTagPush',
-              f'-Pdocker-repository-root={docker_repo_root}',
-              f'-Pdocker-tag={java_tag}',
-          ],
-          cwd=wt_dir,
-          env=env,
-      )
+    if (needs_java or needs_xlang) and not skip_container_build and not java_container_override:
+      if reuse_containers and java_image and _container_image_exists(java_image):
+        LOG.info('Reusing existing Java SDK container: %s', java_image)
+      else:
+        _run_cmd(
+            [
+                gradlew,
+                '--no-daemon',
+                ':sdks:java:container:java17:dockerTagPush',
+                f'-Pdocker-repository-root={docker_repo_root}',
+                f'-Pdocker-tag={img_tag}',
+            ],
+            cwd=wt_dir,
+            env=env,
+        )
+
     if needs_java_arm64 and not skip_container_build and not java_arm64_container_override:
-      _run_cmd(
-          [
-              gradlew,
-              '--no-daemon',
-              ':sdks:java:container:java17:dockerTagPush',
-              f'-Pdocker-repository-root={docker_repo_root}',
-              f'-Pdocker-tag={java_tag}-arm64',
-              '-Parchitecture=arm64',
-          ],
-          cwd=wt_dir,
-          env=env,
-      )
+      if reuse_containers and java_arm64_image and _container_image_exists(java_arm64_image):
+        LOG.info('Reusing existing Java ARM64 container: %s', java_arm64_image)
+      elif _docker_supports_arm64():
+        _run_cmd(
+            [
+                gradlew,
+                '--no-daemon',
+                ':sdks:java:container:java17:dockerTagPush',
+                f'-Pdocker-repository-root={docker_repo_root}',
+                f'-Pdocker-tag={img_tag}-arm64',
+                '-Parchitecture=arm64',
+            ],
+            cwd=wt_dir,
+            env=env,
+        )
+      else:
+        LOG.warning(
+            'Local Docker buildx lacks linux/arm64 support; skipping local ARM64 build for %s. '
+            'Pass --java-arm64-container-a/b or build via Cloud Build to enable ARM64 benchmarks.',
+            java_arm64_image,
+        )
+        artifacts.java_arm64_container_image = None
 
   if needs_python:
     # Overlay the benchmark package into the worktree so BOTH the submission
-    # venv and the worker sdist carry the suite while using the exact SHA's SDK.
+    # venv and the worker container/sdist carry the suite while using the exact SHA's SDK.
     src_py_suite = os.path.join(harness_repo_root, PYTHON_SUITE_REL_PATH)
     dst_py_suite = os.path.join(wt_dir, PYTHON_SUITE_REL_PATH)
     if os.path.exists(dst_py_suite):
@@ -210,19 +258,67 @@ def build_artifacts_for_sha(
         dst_py_suite,
         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.egg-info'))
 
+    if not skip_container_build and not python_container_override:
+      if reuse_containers and python_image and _container_image_exists(python_image):
+        LOG.info('Reusing existing Python SDK container: %s', python_image)
+      else:
+        gradlew = os.path.join(wt_dir, 'gradlew')
+        _run_cmd(
+            [
+                gradlew,
+                '--no-daemon',
+                ':sdks:python:container:py311:dockerTagPush',
+                f'-Pdocker-repository-root={docker_repo_root}',
+                f'-Pdocker-tag={img_tag}',
+            ],
+            cwd=wt_dir,
+            env=env,
+        )
+
+    if needs_python_arm64 and not skip_container_build and not python_arm64_container_override:
+      if reuse_containers and python_arm64_image and _container_image_exists(python_arm64_image):
+        LOG.info('Reusing existing Python ARM64 container: %s', python_arm64_image)
+      elif _docker_supports_arm64():
+        gradlew = os.path.join(wt_dir, 'gradlew')
+        _run_cmd(
+            [
+                gradlew,
+                '--no-daemon',
+                ':sdks:python:container:py311:dockerTagPush',
+                f'-Pdocker-repository-root={docker_repo_root}',
+                f'-Pdocker-tag={img_tag}-arm64',
+                '-Parchitecture=arm64',
+            ],
+            cwd=wt_dir,
+            env=env,
+        )
+      else:
+        LOG.warning(
+            'Local Docker buildx lacks linux/arm64 support; skipping local Python ARM64 build for %s.',
+            python_arm64_image,
+        )
+        artifacts.python_arm64_container_image = None
+
     py_exe = python_executable or sys.executable
     venv_dir = os.path.join(work_dir, f'venv_{short_sha}')
     venv_python = os.path.join(venv_dir, 'bin', 'python')
     if not os.path.exists(venv_python):
       _run_cmd([py_exe, '-m', 'venv', venv_dir])
     py_sdk_dir = os.path.join(wt_dir, PYTHON_SDK_REL_PATH)
-    _run_cmd([venv_python, '-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel', 'build'])
-    _run_cmd([venv_python, '-m', 'build', '--sdist', '--no-isolation'], cwd=py_sdk_dir)
-    sdists = sorted(glob.glob(os.path.join(py_sdk_dir, 'dist', 'apache_beam-*.tar.gz')))
+    sdists = sorted(glob.glob(os.path.join(py_sdk_dir, 'dist', 'apache*beam-*.tar.gz')))
+    if not sdists:
+      _run_cmd([venv_python, '-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel', 'build', 'cython', 'numpy'])
+      _run_cmd([venv_python, '-m', 'build', '--sdist', '--no-isolation'], cwd=py_sdk_dir)
+      sdists = sorted(glob.glob(os.path.join(py_sdk_dir, 'dist', 'apache*beam-*.tar.gz')))
     if not sdists:
       raise RuntimeError(f'Failed to locate built Python sdist under {py_sdk_dir}/dist')
     artifacts.python_sdist_path = sdists[-1]
-    _run_cmd([venv_python, '-m', 'pip', 'install', f'{artifacts.python_sdist_path}[gcp]'])
+    check_installed = subprocess.run(
+        [venv_python, '-c', 'import apache_beam.testing.benchmarks.dataflow_benchmark_suite.pipelines.batch_analytical'],
+        capture_output=True,
+    )
+    if check_installed.returncode != 0:
+      _run_cmd([venv_python, '-m', 'pip', 'install', f'{artifacts.python_sdist_path}[gcp]'])
     artifacts.python_venv_bin = venv_python
 
   return artifacts

@@ -200,6 +200,8 @@ class BenchmarkSpec:
       sdk_container_image: Optional[str] = None,
       sdk_location: Optional[str] = None,
       dataflow_worker_jar: Optional[str] = None,
+      subnetwork: Optional[str] = None,
+      scale: str = 'full',
       use_camel_case: bool = True,
   ) -> List[str]:
     """Generates exact Dataflow pipeline flags for Java (camelCase) or Python (snake_case)."""
@@ -215,6 +217,8 @@ class BenchmarkSpec:
         opt('stagingLocation', 'staging_location', staging_location),
         opt('jobName', 'job_name', job_name),
     ]
+    if subnetwork:
+      flags.append(opt('subnetwork', 'subnetwork', subnetwork))
 
     experiments: List[str] = []
     service_options: List[str] = []
@@ -247,6 +251,17 @@ class BenchmarkSpec:
       experiments.extend(['use_runner_v2', 'use_unified_worker', 'beam_fn_api'])
 
     pool = self.worker_pool
+    worker_cap = None
+    if scale == 'small':
+      worker_cap = 1 if (pool.gpu_type and pool.gpu_count > 0) else 4
+    elif scale == 'smoke':
+      worker_cap = 1 if (pool.gpu_type and pool.gpu_count > 0) else 2
+
+    def _cap(val: Optional[int]) -> Optional[int]:
+      if val is None or worker_cap is None:
+        return val
+      return max(1, min(val, worker_cap))
+
     if pool.auto_vm is not None:
       avm = pool.auto_vm
       if avm.families:
@@ -263,8 +278,10 @@ class BenchmarkSpec:
         flags.append(
             opt('workerMachineType', 'machine_type', pool.machine_type))
       disk_type, disk_size_gb = pool.resolved_disk()
+      if disk_size_gb and scale in ('small', 'smoke'):
+        disk_size_gb = min(disk_size_gb, 100)
       if disk_type:
-        disk_url = f'compute.googleapis.com/projects/{project}/zones/{region}-a/diskTypes/{disk_type}'
+        disk_url = f'compute.googleapis.com/projects//zones//diskTypes/{disk_type}'
         flags.append(opt('workerDiskType', 'worker_disk_type', disk_url))
       if disk_size_gb:
         flags.append(opt('diskSizeGb', 'disk_size_gb', disk_size_gb))
@@ -275,21 +292,28 @@ class BenchmarkSpec:
 
     if pool.fixed_workers is not None:
       flags.append(opt('autoscalingAlgorithm', 'autoscaling_algorithm', 'NONE'))
-      flags.append(opt('numWorkers', 'num_workers', pool.fixed_workers))
+      flags.append(opt('numWorkers', 'num_workers', _cap(pool.fixed_workers)))
     else:
       flags.append(
           opt('autoscalingAlgorithm', 'autoscaling_algorithm', 'THROUGHPUT_BASED'))
-      if pool.initial_workers is not None:
-        flags.append(opt('numWorkers', 'num_workers', pool.initial_workers))
-      if pool.max_workers is not None:
-        flags.append(opt('maxNumWorkers', 'max_num_workers', pool.max_workers))
-      if pool.min_workers is not None:
-        service_options.append(f'min_num_workers={pool.min_workers}')
+      init_w = _cap(pool.initial_workers)
+      max_w = _cap(pool.max_workers)
+      min_w = _cap(pool.min_workers)
+      if min_w is not None and max_w is not None and min_w > max_w:
+        min_w = max_w
+      if init_w is not None and max_w is not None and init_w > max_w:
+        init_w = max_w
+      if init_w is not None:
+        flags.append(opt('numWorkers', 'num_workers', init_w))
+      if max_w is not None:
+        flags.append(opt('maxNumWorkers', 'max_num_workers', max_w))
+      if min_w is not None:
+        service_options.append(f'min_num_workers={min_w}')
 
     if sdk_container_image:
       flags.append(
           opt('sdkContainerImage', 'sdk_container_image', sdk_container_image))
-    if sdk_location and not use_camel_case:
+    if sdk_location and not use_camel_case and not sdk_container_image:
       flags.append(f'--sdk_location={sdk_location}')
     if dataflow_worker_jar and use_camel_case and self.runner_mode == RunnerMode.RUNNER_V1:
       flags.append(f'--dataflowWorkerJar={dataflow_worker_jar}')

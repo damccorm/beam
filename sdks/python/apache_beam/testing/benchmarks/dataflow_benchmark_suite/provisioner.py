@@ -54,6 +54,8 @@ class InfraConfig:
   spanner_table: str = 'BenchmarkEvents'
   spanner_change_stream: str = 'BenchmarkChangeStream'
   kafka_bootstrap_servers: str = 'localhost:9092'
+  kafka_cluster: str = ''
+  subnetwork: str = ''
   mock_rpc_endpoint: str = ''
   dataset_base_uri: str = ''
   pubsub_prefix: str = 'df-bench'
@@ -102,12 +104,20 @@ def ensure_core_gcp_fixtures(
     infra: InfraConfig,
     specs: Sequence[BenchmarkSpec],
     *,
+    scale: str = 'full',
     dry_run: bool = False,
 ) -> Dict[str, List[str]]:
-  """Ensures required BigQuery datasets and Pub/Sub topics/subscriptions exist for selected specs."""
-  created: Dict[str, List[str]] = {'bigquery': [], 'pubsub_topics': [], 'pubsub_subs': []}
+  """Ensures required BQ, Pub/Sub, Bigtable, Spanner, and Managed Kafka fixtures exist."""
+  created: Dict[str, List[str]] = {
+      'bigquery': [],
+      'pubsub_topics': [],
+      'pubsub_subs': [],
+      'bigtable_tables': [],
+      'spanner_databases': [],
+      'kafka_topics': [],
+  }
 
-  # 1. BigQuery dataset
+  # 1. BigQuery dataset + periodic reference lookup table
   bq_cmd = ['bq', '--location', infra.region, 'mk', '-d', f'{infra.project}:{infra.bq_dataset}']
   if dry_run:
     LOG.info('[dry-run] %s', ' '.join(bq_cmd))
@@ -115,13 +125,32 @@ def ensure_core_gcp_fixtures(
     subprocess.run(bq_cmd, capture_output=True, text=True)
   created['bigquery'].append(f'{infra.project}:{infra.bq_dataset}')
 
+  needs_lookup_bq = any(ConnectorKind.BQ_PERIODIC_SIDE_INPUT in s.sources for s in specs)
+  if needs_lookup_bq and not dry_run:
+    ref_tbl = f'{infra.project}.{infra.bq_dataset}.periodic_reference_lookup'
+    sql = (
+        f'CREATE TABLE IF NOT EXISTS `{ref_tbl}` AS '
+        'SELECT CONCAT("k_", CAST(n AS STRING)) AS record_key, '
+        'CONCAT("ref_payload_", CAST(n AS STRING)) AS payload '
+        'FROM UNNEST(GENERATE_ARRAY(0, 9999)) AS n'
+    )
+    subprocess.run(
+        ['bq', 'query', '--use_legacy_sql=false', f'--project_id={infra.project}', sql],
+        capture_output=True,
+        text=True,
+    )
+
   # 2. Pub/Sub topics & subscriptions required by selected benchmarks
   needed_topics: Set[str] = set()
   needed_subs: Set[tuple] = set()
+  needed_kafka_topics: Set[str] = set()
+  needs_bigtable = False
+  needs_spanner = False
   for spec in specs:
     ds_key = spec.datasets[0]
+    ds_slug = ds_key.replace('_', '-')
     if ConnectorKind.PUBSUB_READ in spec.sources:
-      t = f'{infra.pubsub_prefix}-in-{ds_key.replace("_", "-")}'
+      t = f'{infra.pubsub_prefix}-in-{ds_slug}'
       s = f'{t}-{spec.id.lower()}-sub'
       needed_topics.add(t)
       needed_subs.add((t, s))
@@ -133,16 +162,86 @@ def ensure_core_gcp_fixtures(
           needed_topics.add(f'{t}-{i}')
     if ConnectorKind.DLQ_SINK in spec.sinks and spec.suite.value == 'streaming':
       needed_topics.add(f'{infra.pubsub_prefix}-dlq-{spec.id.lower()}')
+    if ConnectorKind.BIGTABLE_SCAN in spec.sources or ConnectorKind.BIGTABLE_WRITE in spec.sinks:
+      needs_bigtable = True
+    if ConnectorKind.SPANNER_CDC_READ in spec.sources or ConnectorKind.SPANNER_WRITE in spec.sinks:
+      needs_spanner = True
+    if (ConnectorKind.KAFKA_READ_BALANCED in spec.sources
+        or ConnectorKind.KAFKA_READ_OVERPARTITIONED in spec.sources):
+      kt = f'bench-{ds_slug}-1024p' if ConnectorKind.KAFKA_READ_OVERPARTITIONED in spec.sources else f'bench-{ds_slug}-64p'
+      needed_kafka_topics.add(kt)
+      if spec.topology == 'S19':
+        needed_kafka_topics.add(f'{kt}-right')
+    if ConnectorKind.KAFKA_WRITE_EOS in spec.sinks:
+      needed_kafka_topics.add(f'bench-out-{spec.id.lower()}')
 
   for topic in sorted(needed_topics):
-    _gcloud(['pubsub', 'topics', 'create', topic, f'--project={infra.project}'], dry_run=dry_run)
+    _gcloud(['pubsub', 'topics', 'create', topic, f'--project={infra.project}', '--quiet'], dry_run=dry_run)
     created['pubsub_topics'].append(topic)
 
   for topic, sub in sorted(needed_subs):
     _gcloud(
-        ['pubsub', 'subscriptions', 'create', sub, f'--topic={topic}', f'--project={infra.project}'],
+        ['pubsub', 'subscriptions', 'create', sub, f'--topic={topic}', f'--project={infra.project}', '--quiet'],
         dry_run=dry_run)
     created['pubsub_subs'].append(sub)
+
+  # 3. Bigtable tables (column family 'cf')
+  if needs_bigtable and infra.bigtable_instance:
+    for tbl in sorted({infra.bigtable_input_table, infra.bigtable_output_table}):
+      _gcloud([
+          'bigtable', 'tables', 'create', tbl,
+          f'--instance={infra.bigtable_instance}',
+          '--column-families=cf',
+          f'--project={infra.project}',
+          '--quiet',
+      ], dry_run=dry_run)
+      created['bigtable_tables'].append(tbl)
+
+  # 4. Spanner databases, BenchmarkEvents table, and Change Stream DDL
+  if needs_spanner and infra.spanner_instance:
+    ddl = (
+        f'CREATE TABLE {infra.spanner_table} ('
+        'record_key STRING(MAX) NOT NULL, '
+        'event_ts_ms INT64, '
+        'customer_id INT64, '
+        'item_id INT64, '
+        'metric_value FLOAT64, '
+        'category INT64, '
+        'payload STRING(MAX)'
+        ') PRIMARY KEY (record_key);'
+        f'CREATE CHANGE STREAM {infra.spanner_change_stream} '
+        f'FOR {infra.spanner_table} '
+        "OPTIONS (retention_period = '24h', value_capture_type = 'NEW_ROW');"
+    )
+    _gcloud([
+        'spanner', 'databases', 'create', infra.spanner_database,
+        f'--instance={infra.spanner_instance}',
+        f'--ddl={ddl}',
+        f'--project={infra.project}',
+        '--quiet',
+    ], dry_run=dry_run)
+    _gcloud([
+        'spanner', 'databases', 'create', infra.spanner_metadata_database,
+        f'--instance={infra.spanner_instance}',
+        f'--project={infra.project}',
+        '--quiet',
+    ], dry_run=dry_run)
+    created['spanner_databases'].extend([infra.spanner_database, infra.spanner_metadata_database])
+
+  # 5. Google Managed Kafka topics
+  if needed_kafka_topics and infra.kafka_cluster:
+    partitions = 16 if scale != 'full' else 64
+    for kt in sorted(needed_kafka_topics):
+      _gcloud([
+          'managed-kafka', 'topics', 'create', kt,
+          f'--cluster={infra.kafka_cluster}',
+          f'--location={infra.region}',
+          f'--partitions={partitions}',
+          '--replication-factor=3',
+          f'--project={infra.project}',
+          '--quiet',
+      ], dry_run=dry_run)
+      created['kafka_topics'].append(kt)
 
   return created
 
@@ -153,6 +252,7 @@ def resolve_benchmark_io_args(
     run_tag: str,
     *,
     use_camel_case: bool,
+    scale: str = 'full',
 ) -> List[str]:
   """Builds benchmark-specific IO/dataset/topology CLI arguments for Java or Python launchers."""
   def arg(camel: str, snake: str, val: Any) -> str:
@@ -308,7 +408,12 @@ def resolve_benchmark_io_args(
     flag_name = camel_name if use_camel_case else snake_name
     if flag_name:
       val = str(tp[key]).lower() if isinstance(tp[key], bool) else tp[key]
+      if key == 'num_buckets' and scale != 'full':
+        val = 16
       args.append(f'--{flag_name}={val}')
+
+  if not use_camel_case and scale != 'full' and spec.topology in ('B14', 'S22'):
+    args.append('--use_mock_model')
 
   return args
 

@@ -165,11 +165,17 @@ public class StorageApiLoads<DestinationT, ElementT>
     }
   }
 
+  private static <T> PCollection<T> rewindowIntoGlobalIfNeeded(PCollection<T> input) {
+    if (input.getWindowingStrategy().getWindowFn() instanceof GlobalWindows) {
+      return input;
+    }
+    return input.apply("rewindowIntoGlobal", Window.into(new GlobalWindows()));
+  }
+
   public WriteResult expandInconsistent(
       PCollection<KV<DestinationT, ElementT>> input,
       Coder<KV<DestinationT, StorageApiWritePayload>> successCoder) {
-    PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow =
-        input.apply("rewindowIntoGlobal", Window.into(new GlobalWindows()));
+    PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow = rewindowIntoGlobalIfNeeded(input);
 
     PCollectionTuple convertMessagesResult =
         inputInGlobalWindow.apply(
@@ -242,8 +248,7 @@ public class StorageApiLoads<DestinationT, ElementT>
         Preconditions.checkStateNotNull(
             this.triggeringFrequency, "A triggering frequency is required for triggered loads");
     // Handle triggered, low-latency loads into BigQuery.
-    PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow =
-        input.apply("rewindowIntoGlobal", Window.into(new GlobalWindows()));
+    PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow = rewindowIntoGlobalIfNeeded(input);
     PCollectionTuple convertMessagesResult =
         inputInGlobalWindow.apply(
             "Convert",
@@ -369,9 +374,7 @@ public class StorageApiLoads<DestinationT, ElementT>
   public WriteResult expandUntriggered(
       PCollection<KV<DestinationT, ElementT>> input,
       Coder<KV<DestinationT, StorageApiWritePayload>> successCoder) {
-    PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow =
-        input.apply(
-            "rewindowIntoGlobal", Window.<KV<DestinationT, ElementT>>into(new GlobalWindows()));
+    PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow = rewindowIntoGlobalIfNeeded(input);
     PCollectionTuple convertMessagesResult =
         inputInGlobalWindow.apply(
             "Convert",

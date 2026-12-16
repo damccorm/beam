@@ -28,10 +28,26 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 /** Encapsulates a BigQuery table destination. */
 public class TableDestination implements Serializable {
   private static final long serialVersionUID = 1L;
+
+  private static final class ParsedSpec {
+    final @Nullable String projectId;
+    final String datasetId;
+    final String tableId;
+    final String shortTableUrn;
+
+    ParsedSpec(@Nullable String projectId, String datasetId, String tableId) {
+      this.projectId = projectId;
+      this.datasetId = datasetId;
+      this.tableId = tableId;
+      this.shortTableUrn = "datasets/" + datasetId + "/tables/" + tableId;
+    }
+  }
+
   private final String tableSpec;
   private final @Nullable String tableDescription;
   private final @Nullable String jsonTimePartitioning;
   private final @Nullable String jsonClustering;
+  private transient volatile @Nullable ParsedSpec parsedSpec;
 
   public TableDestination(String tableSpec, @Nullable String tableDescription) {
     this(tableSpec, tableDescription, (String) null, (String) null);
@@ -122,28 +138,41 @@ public class TableDestination implements Serializable {
     return tableSpec;
   }
 
+  private ParsedSpec getParsedSpec() {
+    ParsedSpec spec = this.parsedSpec;
+    if (spec == null) {
+      TableReference ref = BigQueryHelpers.parseTableSpec(tableSpec);
+      spec = new ParsedSpec(ref.getProjectId(), ref.getDatasetId(), ref.getTableId());
+      this.parsedSpec = spec;
+    }
+    return spec;
+  }
+
   /** Return the tablespec in projects/[project]/datasets/[dataset]/tables/[table] format. */
   public String getTableUrn(BigQueryOptions bigQueryOptions) {
-    TableReference table = getTableReference();
-    if (Strings.isNullOrEmpty(table.getProjectId())) {
-      table.setProjectId(
+    ParsedSpec spec = getParsedSpec();
+    String projectId = spec.projectId;
+    if (Strings.isNullOrEmpty(projectId)) {
+      projectId =
           bigQueryOptions.getBigQueryProject() == null
               ? bigQueryOptions.getProject()
-              : bigQueryOptions.getBigQueryProject());
+              : bigQueryOptions.getBigQueryProject();
     }
-    return String.format(
-        "projects/%s/datasets/%s/tables/%s",
-        table.getProjectId(), table.getDatasetId(), table.getTableId());
+    return "projects/" + projectId + "/" + spec.shortTableUrn;
   }
 
   /** Return shortened tablespec in datasets/[dataset]/tables/[table] format. */
   public String getShortTableUrn() {
-    TableReference table = getTableReference();
-    return String.format("datasets/%s/tables/%s", table.getDatasetId(), table.getTableId());
+    return getParsedSpec().shortTableUrn;
   }
 
   public TableReference getTableReference() {
-    return BigQueryHelpers.parseTableSpec(tableSpec);
+    ParsedSpec spec = getParsedSpec();
+    TableReference ref = new TableReference();
+    @SuppressWarnings("nullness")
+    TableReference unused = ref.setProjectId(spec.projectId);
+    ref.setDatasetId(spec.datasetId).setTableId(spec.tableId);
+    return ref;
   }
 
   public @Nullable String getJsonTimePartitioning() {

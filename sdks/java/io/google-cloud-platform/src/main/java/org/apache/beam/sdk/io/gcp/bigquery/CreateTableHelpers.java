@@ -44,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.apache.beam.sdk.coders.Coder;
 import org.apache.beam.sdk.extensions.gcp.util.BackOffAdapter;
 import org.apache.beam.sdk.io.gcp.bigquery.BigQueryIO.Write.CreateDisposition;
@@ -60,6 +61,7 @@ public class CreateTableHelpers {
    * <p>TODO: We should put a bound on memory usage of this. Use guava cache instead.
    */
   private static Set<String> createdTables = Collections.newSetFromMap(new ConcurrentHashMap<>());
+  private static final AtomicLong clearEpoch = new AtomicLong();
 
   private static final Duration INITIAL_RPC_BACKOFF = Duration.millis(500);
   private static final FluentBackoff DEFAULT_BACKOFF_FACTORY =
@@ -124,8 +126,9 @@ public class CreateTableHelpers {
             + " if you provided a custom DynamicDestinations instance, override"
             + " getDestinationCoder() to return TableDestinationCoderV3.",
         tableDestination);
-    TableReference tableReference = tableDestination.getTableReference().clone();
+    TableReference tableReference = tableDestination.getTableReference();
     if (Strings.isNullOrEmpty(tableReference.getProjectId())) {
+      tableReference = tableReference.clone();
       tableReference.setProjectId(bigQueryOptions.getProject());
       tableDestination = tableDestination.withTableReference(tableReference);
     }
@@ -233,10 +236,15 @@ public class CreateTableHelpers {
     createdTables.add(tableSpec);
   }
 
+  static long getClearEpoch() {
+    return clearEpoch.get();
+  }
+
   @VisibleForTesting
   static void clearCreatedTables() {
     synchronized (createdTables) {
       createdTables.clear();
+      clearEpoch.incrementAndGet();
     }
   }
 }

@@ -19,7 +19,8 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.grpc.Status;
-import java.time.Instant;
+import java.util.EnumMap;
+import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.beam.runners.core.metrics.MonitoringInfoConstants;
@@ -82,6 +83,46 @@ public class BigQuerySinkMetrics {
   private static final String RPC_METHOD = "rpc_method";
   private static final String ROW_STATUS = "row_status";
 
+  private static final int MAX_TABLE_METRIC_CACHE_SIZE = 1024;
+  private static final EnumMap<RpcMethod, Histogram> RPC_LATENCY_HISTOGRAMS =
+      new EnumMap<>(RpcMethod.class);
+  private static final EnumMap<RpcMethod, Counter> THROTTLED_TIME_COUNTERS =
+      new EnumMap<>(RpcMethod.class);
+  private static final ConcurrentHashMap<String, Counter> RPC_REQUEST_COUNTERS_NO_TABLE =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, Counter> RPC_REQUEST_COUNTERS_WITH_TABLE =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, Counter> ROW_STATUS_COUNTERS_NO_TABLE =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, Counter> ROW_STATUS_COUNTERS_WITH_TABLE =
+      new ConcurrentHashMap<>();
+
+  static {
+    HistogramData.BucketType latencyBuckets = HistogramData.ExponentialBuckets.of(0, 17);
+    Counter coarseThrottle = BigQueryServicesImpl.StorageClientImpl.THROTTLING_MSECS;
+    for (RpcMethod m : RpcMethod.values()) {
+      LabeledMetricNameUtils.MetricNameBuilder latBuilder =
+          LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(RPC_LATENCY);
+      latBuilder.addLabel(RPC_METHOD, m.toString());
+      latBuilder.addMetricLabel(MonitoringInfoConstants.Labels.PER_WORKER_METRIC, "true");
+      RPC_LATENCY_HISTOGRAMS.put(
+          m, new DelegatingHistogram(latBuilder.build(METRICS_NAMESPACE), latencyBuckets, false));
+
+      LabeledMetricNameUtils.MetricNameBuilder thrBuilder =
+          LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(THROTTLED_TIME);
+      thrBuilder.addLabel(RPC_METHOD, m.toString());
+      MetricName thrName = thrBuilder.build(METRICS_NAMESPACE);
+      Counter fineCounter = new DelegatingCounter(thrName, false, true);
+      THROTTLED_TIME_COUNTERS.put(
+          m,
+          new NestedCounter(
+              MetricName.named(
+                  METRICS_NAMESPACE, thrName.getName() + coarseThrottle.getName().getName()),
+              fineCounter,
+              coarseThrottle));
+    }
+  }
+
   /**
    * Returns a Counter in namespace BigQuerySink and name
    * 'RpcRequests-Method:{method}RpcStatus:{status};TableId:{tableId}'. TableId label is dropped if
@@ -94,16 +135,40 @@ public class BigQuerySinkMetrics {
    */
   @VisibleForTesting
   static Counter createRPCRequestCounter(RpcMethod method, String rpcStatus, String tableId) {
+    if (!BigQuerySinkMetrics.supportMetricsDeletion) {
+      String key = method.name() + "|" + rpcStatus;
+      Counter cached = RPC_REQUEST_COUNTERS_NO_TABLE.get(key);
+      if (cached != null) {
+        return cached;
+      }
+      LabeledMetricNameUtils.MetricNameBuilder nameBuilder =
+          LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(RPC_REQUESTS);
+      nameBuilder.addLabel(RPC_METHOD, method.toString());
+      nameBuilder.addLabel(RPC_STATUS_LABEL, rpcStatus);
+      Counter counter = new DelegatingCounter(nameBuilder.build(METRICS_NAMESPACE), false, true);
+      if (RPC_REQUEST_COUNTERS_NO_TABLE.size() < MAX_TABLE_METRIC_CACHE_SIZE) {
+        RPC_REQUEST_COUNTERS_NO_TABLE.putIfAbsent(key, counter);
+      }
+      return counter;
+    }
+
+    String key = method.name() + "|" + rpcStatus + "|" + tableId;
+    Counter cached = RPC_REQUEST_COUNTERS_WITH_TABLE.get(key);
+    if (cached != null) {
+      return cached;
+    }
     LabeledMetricNameUtils.MetricNameBuilder nameBuilder =
         LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(RPC_REQUESTS);
     nameBuilder.addLabel(RPC_METHOD, method.toString());
     nameBuilder.addLabel(RPC_STATUS_LABEL, rpcStatus);
-    if (BigQuerySinkMetrics.supportMetricsDeletion) {
-      nameBuilder.addLabel(TABLE_ID_LABEL, tableId);
-    }
+    nameBuilder.addLabel(TABLE_ID_LABEL, tableId);
 
     MetricName metricName = nameBuilder.build(METRICS_NAMESPACE);
-    return new DelegatingCounter(metricName, false, true);
+    Counter counter = new DelegatingCounter(metricName, false, true);
+    if (RPC_REQUEST_COUNTERS_WITH_TABLE.size() < MAX_TABLE_METRIC_CACHE_SIZE) {
+      RPC_REQUEST_COUNTERS_WITH_TABLE.putIfAbsent(key, counter);
+    }
+    return counter;
   }
 
   /**
@@ -115,17 +180,16 @@ public class BigQuerySinkMetrics {
    * @return Histogram with exponential buckets with a size 2 growth factor.
    */
   static Histogram createRPCLatencyHistogram(RpcMethod method) {
+    Histogram cached = RPC_LATENCY_HISTOGRAMS.get(method);
+    if (cached != null) {
+      return cached;
+    }
     LabeledMetricNameUtils.MetricNameBuilder nameBuilder =
         LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(RPC_LATENCY);
     nameBuilder.addLabel(RPC_METHOD, method.toString());
     nameBuilder.addMetricLabel(MonitoringInfoConstants.Labels.PER_WORKER_METRIC, "true");
     MetricName metricName = nameBuilder.build(METRICS_NAMESPACE);
-
-    // Create Exponential histogram buckets with the following parameters:
-    // 0 scale, resulting in bucket widths with a size 2 growth factor.
-    // 17 buckets, so the max latency of that can be stored is (2^17 millis ~= 130 seconds).
     HistogramData.BucketType buckets = HistogramData.ExponentialBuckets.of(0, 17);
-
     return new DelegatingHistogram(metricName, buckets, false);
   }
 
@@ -136,12 +200,7 @@ public class BigQuerySinkMetrics {
    * @param method StorageWriteAPI write method.
    */
   private static void updateRpcLatencyMetric(@Nonnull Context<?> c, RpcMethod method) {
-    @Nullable Instant operationStartTime = c.getOperationStartTime();
-    @Nullable Instant operationEndTime = c.getOperationEndTime();
-    if (operationStartTime == null || operationEndTime == null) {
-      return;
-    }
-    long timeElapsed = java.time.Duration.between(operationStartTime, operationEndTime).toMillis();
+    long timeElapsed = c.getOperationElapsedMillis();
     if (timeElapsed > 0) {
       BigQuerySinkMetrics.createRPCLatencyHistogram(method).update((double) timeElapsed);
     }
@@ -157,17 +216,40 @@ public class BigQuerySinkMetrics {
    */
   public static Counter appendRowsRowStatusCounter(
       RowStatus rowStatus, String rpcStatus, String tableId) {
+    if (!BigQuerySinkMetrics.supportMetricsDeletion) {
+      String key = rowStatus.name() + "|" + rpcStatus;
+      Counter cached = ROW_STATUS_COUNTERS_NO_TABLE.get(key);
+      if (cached != null) {
+        return cached;
+      }
+      LabeledMetricNameUtils.MetricNameBuilder nameBuilder =
+          LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(APPEND_ROWS_ROW_STATUS);
+      nameBuilder.addLabel(ROW_STATUS, rowStatus.toString());
+      nameBuilder.addLabel(RPC_STATUS_LABEL, rpcStatus);
+      Counter counter = new DelegatingCounter(nameBuilder.build(METRICS_NAMESPACE), false, true);
+      if (ROW_STATUS_COUNTERS_NO_TABLE.size() < MAX_TABLE_METRIC_CACHE_SIZE) {
+        ROW_STATUS_COUNTERS_NO_TABLE.putIfAbsent(key, counter);
+      }
+      return counter;
+    }
+
+    String key = rowStatus.name() + "|" + rpcStatus + "|" + tableId;
+    Counter cached = ROW_STATUS_COUNTERS_WITH_TABLE.get(key);
+    if (cached != null) {
+      return cached;
+    }
     LabeledMetricNameUtils.MetricNameBuilder nameBuilder =
         LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(APPEND_ROWS_ROW_STATUS);
     nameBuilder.addLabel(ROW_STATUS, rowStatus.toString());
     nameBuilder.addLabel(RPC_STATUS_LABEL, rpcStatus);
-    if (BigQuerySinkMetrics.supportMetricsDeletion) {
-      nameBuilder.addLabel(TABLE_ID_LABEL, tableId);
-    }
+    nameBuilder.addLabel(TABLE_ID_LABEL, tableId);
 
     MetricName metricName = nameBuilder.build(METRICS_NAMESPACE);
-
-    return new DelegatingCounter(metricName, false, true);
+    Counter counter = new DelegatingCounter(metricName, false, true);
+    if (ROW_STATUS_COUNTERS_WITH_TABLE.size() < MAX_TABLE_METRIC_CACHE_SIZE) {
+      ROW_STATUS_COUNTERS_WITH_TABLE.putIfAbsent(key, counter);
+    }
+    return counter;
   }
 
   /**
@@ -176,14 +258,15 @@ public class BigQuerySinkMetrics {
    * @param method StorageWriteAPI write method.
    */
   public static Counter throttledTimeCounter(RpcMethod method) {
-
+    Counter cached = THROTTLED_TIME_COUNTERS.get(method);
+    if (cached != null) {
+      return cached;
+    }
     LabeledMetricNameUtils.MetricNameBuilder nameBuilder =
         LabeledMetricNameUtils.MetricNameBuilder.baseNameBuilder(THROTTLED_TIME);
     nameBuilder.addLabel(RPC_METHOD, method.toString());
     MetricName metricName = nameBuilder.build(METRICS_NAMESPACE);
-    // for specific method
     Counter fineCounter = new DelegatingCounter(metricName, false, true);
-    // for overall throttling time, used by runner for scaling decision
     Counter coarseCounter = BigQueryServicesImpl.StorageClientImpl.THROTTLING_MSECS;
     return new NestedCounter(
         MetricName.named(

@@ -57,11 +57,32 @@ import org.slf4j.LoggerFactory;
 class DynamicDestinationsHelpers {
   private static final Logger LOG = LoggerFactory.getLogger(DynamicDestinationsHelpers.class);
 
+  /**
+   * Returns true if {@code dd.getDestination(element)} is independent of the element, timestamp,
+   * window, and pane (so it can be resolved once with a {@code null} {@link ValueInSingleWindow}
+   * and cached across elements).
+   */
+  static boolean isConstantDestination(DynamicDestinations<?, ?> dd) {
+    Class<?> cls = dd.getClass();
+    if (cls == ConstantTableDestinations.class) {
+      return true;
+    }
+    if (cls == ConstantSchemaDestinations.class
+        || cls == ConstantTableConstraintsDestinations.class
+        || cls == ConstantTimePartitioningClusteringDestinations.class
+        || cls == SchemaFromViewDestinations.class
+        || cls == MatchTableDynamicDestinations.class) {
+      return isConstantDestination(((DelegatingDynamicDestinations<?, ?>) dd).inner);
+    }
+    return false;
+  }
+
   /** Always returns a constant table destination. */
   static class ConstantTableDestinations<T> extends DynamicDestinations<T, TableDestination> {
     private final ValueProvider<String> tableSpec;
     private final @Nullable String tableDescription;
     private final boolean clusteringEnabled;
+    private transient @Nullable TableDestination cachedDestination;
 
     ConstantTableDestinations(
         ValueProvider<String> tableSpec,
@@ -91,9 +112,15 @@ class DynamicDestinationsHelpers {
 
     @Override
     public TableDestination getDestination(@Nullable ValueInSingleWindow<T> element) {
+      TableDestination cached = cachedDestination;
+      if (cached != null) {
+        return cached;
+      }
       String tableSpec = this.tableSpec.get();
       checkArgument(tableSpec != null, "tableSpec can not be null");
-      return new TableDestination(tableSpec, tableDescription);
+      cached = new TableDestination(tableSpec, tableDescription);
+      cachedDestination = cached;
+      return cached;
     }
 
     @Override
@@ -241,6 +268,7 @@ class DynamicDestinationsHelpers {
   static class ConstantTableConstraintsDestinations<T, DestinationT>
       extends DelegatingDynamicDestinations<T, DestinationT> {
     private final String jsonTableConstraints;
+    private transient volatile @Nullable TableConstraints cachedTableConstraints;
 
     ConstantTableConstraintsDestinations(
         DynamicDestinations<T, DestinationT> inner, TableConstraints tableConstraints) {
@@ -250,7 +278,12 @@ class DynamicDestinationsHelpers {
 
     @Override
     public TableConstraints getTableConstraints(DestinationT destination) {
-      return BigQueryHelpers.fromJsonString(jsonTableConstraints, TableConstraints.class);
+      TableConstraints cached = cachedTableConstraints;
+      if (cached == null) {
+        cached = BigQueryHelpers.fromJsonString(jsonTableConstraints, TableConstraints.class);
+        cachedTableConstraints = cached;
+      }
+      return cached;
     }
 
     @Override
@@ -265,7 +298,18 @@ class DynamicDestinationsHelpers {
   /** Returns the same schema for every table. */
   static class ConstantSchemaDestinations<T, DestinationT>
       extends DelegatingDynamicDestinations<T, DestinationT> {
+    private static final class CachedSchema {
+      final String json;
+      final TableSchema schema;
+
+      CachedSchema(String json, TableSchema schema) {
+        this.json = json;
+        this.schema = schema;
+      }
+    }
+
     private final ValueProvider<String> jsonSchema;
+    private transient volatile @Nullable CachedSchema cachedSchema;
 
     ConstantSchemaDestinations(
         DynamicDestinations<T, DestinationT> inner, ValueProvider<String> jsonSchema) {
@@ -278,7 +322,13 @@ class DynamicDestinationsHelpers {
     public TableSchema getSchema(DestinationT destination) {
       String jsonSchema = this.jsonSchema.get();
       checkArgument(jsonSchema != null, "jsonSchema can not be null");
-      return BigQueryHelpers.fromJsonString(jsonSchema, TableSchema.class);
+      CachedSchema cached = this.cachedSchema;
+      if (cached != null && jsonSchema.equals(cached.json)) {
+        return cached.schema;
+      }
+      TableSchema parsed = BigQueryHelpers.fromJsonString(jsonSchema, TableSchema.class);
+      this.cachedSchema = new CachedSchema(jsonSchema, parsed);
+      return parsed;
     }
 
     @Override

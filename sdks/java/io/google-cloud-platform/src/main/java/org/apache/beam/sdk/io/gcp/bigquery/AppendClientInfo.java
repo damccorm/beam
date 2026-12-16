@@ -232,7 +232,11 @@ abstract class AppendClientInfo {
     BigQueryServices.StreamAppendClient client =
         Preconditions.checkStateNotNull(getStreamAppendClient());
     if (executor != null) {
-      runAsyncIgnoreFailure(executor, client::unpin);
+      // Fast path: decrement pin count inline when it won't trigger streamWriter.close(), avoiding
+      // a FutureTask + SynchronousQueue park/unpark on every AppendRows batch.
+      if (!client.tryUnpinNonBlocking()) {
+        runAsyncIgnoreFailure(executor, client::unpin);
+      }
     } else {
       client.unpin();
     }

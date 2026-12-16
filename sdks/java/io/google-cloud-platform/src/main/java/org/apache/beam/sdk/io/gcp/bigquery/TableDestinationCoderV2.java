@@ -57,4 +57,11 @@ public class TableDestinationCoderV2 extends AtomicCoder<TableDestination> {
 
   @Override
   public void verifyDeterministic() throws NonDeterministicException {}
+
+  @Override
+  public boolean consistentWithEquals() {
+    // Encodes exactly (tableSpec, tableDescription, jsonTimePartitioning) with StringUtf8Coder and
+    // NullableCoder<String>, matching TableDestination.equals/hashCode.
+    return true;
+  }
 }

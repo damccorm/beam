@@ -57,7 +57,7 @@ public interface BigQueryOptions
   @Description(
       "If specified, the given number of maximum concurrent threads will be used to insert "
           + "rows from one bundle to BigQuery service with streaming insert API.")
-  @Default.Integer(3)
+  @Default.Integer(8)
   Integer getInsertBundleParallelism();
 
   void setInsertBundleParallelism(Integer parallelism);
@@ -75,7 +75,7 @@ public interface BigQueryOptions
   void setMaxStreamingRowsToBatch(Long value);
 
   @Description("The maximum byte size of a single streaming insert to BigQuery.")
-  @Default.Long(64L * 1024L)
+  @Default.Long(1024L * 1024L)
   Long getMaxStreamingBatchSize();
 
   void setMaxStreamingBatchSize(Long value);

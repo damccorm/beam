@@ -51,10 +51,12 @@ dependencies {
   provided library.java.hadoop_client
   permitUnusedDeclared library.java.hadoop_client
   provided library.java.hadoop_common
+  provided library.java.zstd_jni
   testImplementation library.java.hadoop_client
   testImplementation project(path: ":sdks:java:core", configuration: "shadowTest")
   testImplementation project(path: ":sdks:java:extensions:avro")
   testImplementation library.java.junit
+  testRuntimeOnly library.java.zstd_jni
   testRuntimeOnly library.java.slf4j_jdk14
   testRuntimeOnly project(path: ":runners:direct-java", configuration: "shadow")
   hadoopVersions.each {kv ->

@@ -197,6 +197,246 @@ public class ParquetIOTest implements Serializable {
   }
 
   @Test
+  public void testWriteAndReadZstd() {
+    List<GenericRecord> records = generateGenericRecords(2000);
+
+    mainPipeline
+        .apply(Create.of(records).withCoder(AvroCoder.of(SCHEMA)))
+        .apply(
+            FileIO.<GenericRecord>write()
+                .via(
+                    ParquetIO.sink(SCHEMA)
+                        .withCompressionCodec(
+                            org.apache.parquet.hadoop.metadata.CompressionCodecName.ZSTD)
+                        .withPageSize(4096)
+                        .withRowGroupSize(65536))
+                .to(temporaryFolder.getRoot().getAbsolutePath()));
+    mainPipeline.run().waitUntilFinish();
+
+    PCollection<GenericRecord> readBack =
+        readPipeline.apply(
+            ParquetIO.read(SCHEMA).from(temporaryFolder.getRoot().getAbsolutePath() + "/*"));
+    PAssert.that(readBack).containsInAnyOrder(records);
+    readPipeline.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testShouldBufferWholeFileWithDefaultOptions() {
+    Configuration defaultConf = new Configuration();
+    org.apache.parquet.ParquetReadOptions defaultOpts =
+        org.apache.parquet.HadoopReadOptions.builder(defaultConf).build();
+    // ParquetReadOptions.useRecordFilter() defaults to true even when no predicate is configured;
+    // whole-file buffering must still activate when recordFilter is NOOP.
+    org.junit.Assert.assertTrue(defaultOpts.useRecordFilter());
+    org.junit.Assert.assertTrue(
+        ParquetIO.ReadFiles.SplitReadFn.shouldBufferWholeFile(
+            null, defaultOpts, true, 28L * 1024 * 1024));
+    // Rejected when projected, partial restriction, empty, or over 32 MiB.
+    org.junit.Assert.assertFalse(
+        ParquetIO.ReadFiles.SplitReadFn.shouldBufferWholeFile(
+            SCHEMA_STRING, defaultOpts, true, 28L * 1024 * 1024));
+    org.junit.Assert.assertFalse(
+        ParquetIO.ReadFiles.SplitReadFn.shouldBufferWholeFile(
+            null, defaultOpts, false, 28L * 1024 * 1024));
+    org.junit.Assert.assertFalse(
+        ParquetIO.ReadFiles.SplitReadFn.shouldBufferWholeFile(null, defaultOpts, true, 0L));
+    org.junit.Assert.assertFalse(
+        ParquetIO.ReadFiles.SplitReadFn.shouldBufferWholeFile(
+            null, defaultOpts, true, 33L * 1024 * 1024));
+    // Rejected when a real filter predicate is configured.
+    Configuration filteredConf = new Configuration();
+    org.apache.parquet.hadoop.ParquetInputFormat.setFilterPredicate(
+        filteredConf,
+        org.apache.parquet.filter2.predicate.FilterApi.eq(
+            org.apache.parquet.filter2.predicate.FilterApi.intColumn("id"), 1));
+    org.apache.parquet.ParquetReadOptions filteredOpts =
+        org.apache.parquet.HadoopReadOptions.builder(filteredConf).build();
+    org.junit.Assert.assertFalse(
+        ParquetIO.ReadFiles.SplitReadFn.shouldBufferWholeFile(
+            null, filteredOpts, true, 28L * 1024 * 1024));
+  }
+
+  @Test
+  public void testBeamParquetInputFileWithOversizedPooledBuffer() throws Exception {
+    // 16-byte synthetic file: 4-byte magic + 4-byte footer payload + 4-byte LE len(4) + "PAR1".
+    byte[] fileBytes =
+        new byte[] {'P', 'A', 'R', '1', 10, 20, 30, 40, 4, 0, 0, 0, 'P', 'A', 'R', '1'};
+    byte[] oversized = new byte[64];
+    System.arraycopy(fileBytes, 0, oversized, 0, fileBytes.length);
+    java.util.Arrays.fill(oversized, fileBytes.length, oversized.length, (byte) 0x7F);
+    java.io.File tmp = temporaryFolder.newFile("oversized.parquet");
+    java.nio.file.Files.write(tmp.toPath(), fileBytes);
+    try (java.nio.channels.SeekableByteChannel ch =
+        java.nio.file.Files.newByteChannel(tmp.toPath())) {
+      ch.position(fileBytes.length); // simulates channel at EOF after whole-file read
+      ParquetIO.ReadFiles.BeamParquetInputFile inputFile =
+          new ParquetIO.ReadFiles.BeamParquetInputFile(ch, oversized, 0L, fileBytes.length);
+      org.junit.Assert.assertEquals(fileBytes.length, inputFile.getLength());
+      try (org.apache.parquet.io.SeekableInputStream stream = inputFile.newStream()) {
+        org.junit.Assert.assertEquals(0L, stream.getPos());
+        byte[] readBack = new byte[fileBytes.length];
+        stream.readFully(readBack);
+        org.junit.Assert.assertArrayEquals(fileBytes, readBack);
+        byte[] tail = inputFile.extractFooterTail();
+        org.junit.Assert.assertNotNull(tail);
+        org.junit.Assert.assertArrayEquals(
+            java.util.Arrays.copyOfRange(fileBytes, 4, 16), tail);
+      }
+    }
+  }
+
+  private static org.apache.parquet.hadoop.metadata.ColumnChunkMetaData makeChunk(
+      String name, long start, long size) {
+    org.apache.parquet.schema.PrimitiveType type =
+        org.apache.parquet.schema.Types.optional(
+                org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .named(name);
+    return org.apache.parquet.hadoop.metadata.ColumnChunkMetaData.get(
+        org.apache.parquet.hadoop.metadata.ColumnPath.fromDotString(name),
+        type,
+        org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY,
+        null,
+        java.util.Collections.singleton(org.apache.parquet.column.Encoding.PLAIN),
+        org.apache.parquet.column.statistics.Statistics.createStats(type),
+        start,
+        0L,
+        100L,
+        size,
+        size);
+  }
+
+  @Test
+  public void testComputeDenseRowGroupSpan() {
+    long mib = 1024L * 1024;
+    // Dense projection (like B6B): [4, 3M) + 1M gap + [4M, 20M) = 19M/20M (95%), trailing 8M skipped.
+    org.apache.parquet.hadoop.metadata.BlockMetaData dense =
+        new org.apache.parquet.hadoop.metadata.BlockMetaData();
+    dense.addColumn(makeChunk("a", 4L, 3 * mib));
+    dense.addColumn(makeChunk("skip_mid", 4L + 3 * mib, 1 * mib));
+    dense.addColumn(makeChunk("b", 4L + 4 * mib, 16 * mib));
+    dense.addColumn(makeChunk("skip_tail", 4L + 20 * mib, 8 * mib));
+    java.util.Set<org.apache.parquet.hadoop.metadata.ColumnPath> req =
+        new java.util.HashSet<>(
+            java.util.Arrays.asList(
+                org.apache.parquet.hadoop.metadata.ColumnPath.fromDotString("a"),
+                org.apache.parquet.hadoop.metadata.ColumnPath.fromDotString("b")));
+    long[] span = ParquetIO.ReadFiles.SplitReadFn.computeDenseRowGroupSpan(dense, req);
+    org.junit.Assert.assertNotNull(span);
+    org.junit.Assert.assertEquals(4L, span[0]);
+    org.junit.Assert.assertEquals(20 * mib, span[1]);
+
+    // Sparse projection (2M + 2M across 20M span = 20% < 75%) is rejected.
+    org.apache.parquet.hadoop.metadata.BlockMetaData sparse =
+        new org.apache.parquet.hadoop.metadata.BlockMetaData();
+    sparse.addColumn(makeChunk("a", 0L, 2 * mib));
+    sparse.addColumn(makeChunk("skip", 2 * mib, 16 * mib));
+    sparse.addColumn(makeChunk("b", 18 * mib, 2 * mib));
+    org.junit.Assert.assertNull(
+        ParquetIO.ReadFiles.SplitReadFn.computeDenseRowGroupSpan(sparse, req));
+
+    // Too small (< 16 MiB) is rejected.
+    org.apache.parquet.hadoop.metadata.BlockMetaData small =
+        new org.apache.parquet.hadoop.metadata.BlockMetaData();
+    small.addColumn(makeChunk("a", 0L, 10 * mib));
+    org.junit.Assert.assertNull(
+        ParquetIO.ReadFiles.SplitReadFn.computeDenseRowGroupSpan(small, req));
+
+    // Too large (> 32 MiB) is rejected.
+    org.apache.parquet.hadoop.metadata.BlockMetaData large =
+        new org.apache.parquet.hadoop.metadata.BlockMetaData();
+    large.addColumn(makeChunk("a", 0L, 33 * mib));
+    org.junit.Assert.assertNull(
+        ParquetIO.ReadFiles.SplitReadFn.computeDenseRowGroupSpan(large, req));
+  }
+
+  @Test
+  public void testBeamParquetInputFilePrefetchRangeAndClear() throws Exception {
+    byte[] fileBytes = new byte[128];
+    for (int i = 0; i < fileBytes.length; i++) {
+      fileBytes[i] = (byte) (i ^ 0x5A);
+    }
+    java.io.File tmp = temporaryFolder.newFile("prefetch.parquet");
+    java.nio.file.Files.write(tmp.toPath(), fileBytes);
+    try (java.nio.channels.SeekableByteChannel ch =
+        java.nio.file.Files.newByteChannel(tmp.toPath())) {
+      ParquetIO.ReadFiles.BeamParquetInputFile inputFile =
+          new ParquetIO.ReadFiles.BeamParquetInputFile(ch);
+      try (org.apache.parquet.io.SeekableInputStream stream = inputFile.newStream()) {
+        // Simulate footer read leaving channel near EOF.
+        stream.seek(120);
+        byte[] tail = new byte[8];
+        stream.readFully(tail);
+        // Prefetch middle range [10, 70) into oversized pooled buffer.
+        byte[] buf = new byte[100];
+        org.junit.Assert.assertTrue(inputFile.prefetchRange(10, 60, buf));
+        stream.seek(20);
+        byte[] mid = new byte[30];
+        stream.readFully(mid);
+        org.junit.Assert.assertArrayEquals(java.util.Arrays.copyOfRange(fileBytes, 20, 50), mid);
+        // Read outside prefetched range still works via underlying channel.
+        stream.seek(90);
+        byte[] after = new byte[10];
+        stream.readFully(after);
+        org.junit.Assert.assertArrayEquals(java.util.Arrays.copyOfRange(fileBytes, 90, 100), after);
+        // Clearing detaches the pooled buffer without breaking subsequent reads.
+        inputFile.clearPrefetchRange(buf);
+        java.util.Arrays.fill(buf, (byte) 0);
+        stream.seek(20);
+        byte[] mid2 = new byte[30];
+        stream.readFully(mid2);
+        org.junit.Assert.assertArrayEquals(java.util.Arrays.copyOfRange(fileBytes, 20, 50), mid2);
+      }
+    }
+  }
+
+  @Test
+  public void testPooledHeapByteBufferAllocator() {
+    int[] probeSizes = {
+      4096, 4097, 5120, 5121, 6144, 7168, 8192, 8193, 163840, 209715, 262144, 1048576, 4194304
+    };
+    for (int sz : probeSizes) {
+      int b = ParquetIO.PooledHeapByteBufferAllocator.bucketFor(sz);
+      int cap = ParquetIO.PooledHeapByteBufferAllocator.bucketSize(b);
+      assertTrue("cap " + cap + " < sz " + sz, cap >= sz);
+      if (b > 0) {
+        int prev = ParquetIO.PooledHeapByteBufferAllocator.bucketSize(b - 1);
+        assertTrue("prev " + prev + " >= sz " + sz, prev < sz);
+      }
+    }
+
+    ParquetIO.PooledHeapByteBufferAllocator alloc =
+        new ParquetIO.PooledHeapByteBufferAllocator(512 * 1024);
+    assertEquals(false, alloc.isDirect());
+
+    java.nio.ByteBuffer b1 = alloc.allocate(209715);
+    assertEquals(209715, b1.capacity());
+    assertEquals(209715, b1.limit());
+    assertEquals(0, b1.position());
+    assertEquals(0, b1.arrayOffset());
+    byte[] backing = b1.array();
+    assertEquals(229376, backing.length);
+    alloc.release(b1);
+    assertEquals(229376L, alloc.getPooledBytes());
+
+    java.nio.ByteBuffer b2 = alloc.allocate(210000);
+    assertEquals(0, b2.arrayOffset());
+    assertTrue("expected pooled backing array reuse", b2.array() == backing);
+    assertEquals(210000, b2.capacity());
+    assertEquals(0L, alloc.getPooledBytes());
+    alloc.release(b2);
+
+    java.nio.ByteBuffer tiny = alloc.allocate(128);
+    alloc.release(tiny);
+    assertEquals(229376L, alloc.getPooledBytes());
+
+    java.nio.ByteBuffer big1 = alloc.allocate(262144);
+    java.nio.ByteBuffer big2 = alloc.allocate(262144);
+    alloc.release(big1);
+    alloc.release(big2);
+    assertTrue(alloc.getPooledBytes() <= 512 * 1024);
+  }
+
+  @Test
   public void testWriteWithRowGroupSizeAndRead() {
     List<GenericRecord> records = generateGenericRecords(1000);
 

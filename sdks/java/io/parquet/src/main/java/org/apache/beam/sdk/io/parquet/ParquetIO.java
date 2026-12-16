@@ -24,17 +24,26 @@ import static org.apache.parquet.hadoop.ParquetFileWriter.Mode.OVERWRITE;
 
 import com.google.auto.value.AutoValue;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
+import java.io.BufferedOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.SeekableByteChannel;
 import java.nio.channels.WritableByteChannel;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
@@ -69,19 +78,23 @@ import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.avro.AvroParquetReader;
 import org.apache.parquet.avro.AvroParquetWriter;
 import org.apache.parquet.avro.AvroReadSupport;
+import org.apache.parquet.bytes.ByteBufferAllocator;
+import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.ParquetProperties;
 import org.apache.parquet.column.page.PageReadStore;
+import org.apache.parquet.compression.CompressionCodecFactory;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.compat.FilterCompat.Filter;
+import org.apache.parquet.hadoop.CodecFactory;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.api.InitContext;
 import org.apache.parquet.hadoop.api.ReadSupport;
+import org.apache.parquet.hadoop.codec.ZstandardCodec;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.io.ColumnIOFactory;
-import org.apache.parquet.io.DelegatingSeekableInputStream;
 import org.apache.parquet.io.InputFile;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.io.OutputFile;
@@ -738,10 +751,177 @@ public class ParquetIO {
       private final String requestSchemaString;
       // Default initial splitting the file into blocks of 64MB. Unit of SPLIT_LIMIT is byte.
       private static final long SPLIT_LIMIT = 64000000;
+      // Cap for buffering an entire unprojected, unfiltered Parquet file in one sequential GET
+      // (eliminating the separate footer HTTP Range GET and enabling parallel striped GCS reads).
+      private static final int WHOLE_FILE_BUFFER_MAX_BYTES = 32 * 1024 * 1024;
+      private static final int WHOLE_FILE_BUFFER_POOL_MIN_BYTES = 4 * 1024 * 1024;
+      // Minimum contiguous projected row-group span to coalesce into a single cold read
+      // (matches GcsUtilV2.PARALLEL_READ_MIN_BYTES so GCS stripes it across parallel Range GETs).
+      private static final int ROW_GROUP_PREFETCH_MIN_BYTES = 16 * 1024 * 1024;
+      private static final long WHOLE_FILE_BUFFER_MIN_HEAP_BYTES = 1024L * 1024 * 1024;
+      private static final int WHOLE_FILE_BUFFER_MAX_PERMITS =
+          Math.max(
+              2, Math.min(8, (int) (Runtime.getRuntime().maxMemory() / (512L * 1024 * 1024))));
+      private static final java.util.concurrent.Semaphore WHOLE_FILE_BUFFER_PERMITS =
+          new java.util.concurrent.Semaphore(WHOLE_FILE_BUFFER_MAX_PERMITS);
+      private static final java.util.ArrayDeque<java.lang.ref.SoftReference<byte[]>>
+          WHOLE_FILE_BUFFER_POOL = new java.util.ArrayDeque<>(WHOLE_FILE_BUFFER_MAX_PERMITS);
+
+      @VisibleForTesting
+      static boolean shouldBufferWholeFile(
+          @Nullable String requestSchemaString,
+          ParquetReadOptions options,
+          boolean fullFileRestriction,
+          long fileSize) {
+        // Note: ParquetReadOptions.useRecordFilter() defaults to true even when no filter
+        // predicate is configured (getRecordFilter() == FilterCompat.NOOP), so check
+        // FilterCompat.isFilteringRequired rather than !options.useRecordFilter().
+        return requestSchemaString == null
+            && !FilterCompat.isFilteringRequired(options.getRecordFilter())
+            && fullFileRestriction
+            && fileSize > 0
+            && fileSize <= WHOLE_FILE_BUFFER_MAX_BYTES;
+      }
+
+      /**
+       * Returns {@code {minStart, span}} when the requested column chunks of {@code block} form a
+       * dense ({@code >= 75%}) contiguous span in {@code [16 MiB, 32 MiB]}, or {@code null}
+       * otherwise. Coalescing such spans turns multiple sequential reads into one cold read that
+       * {@code GcsSeekableByteChannel} can stripe in parallel without reading trailing unprojected
+       * columns or over-reading sparse projections.
+       */
+      @VisibleForTesting
+      static @Nullable long[] computeDenseRowGroupSpan(
+          org.apache.parquet.hadoop.metadata.BlockMetaData block,
+          java.util.Set<org.apache.parquet.hadoop.metadata.ColumnPath> requestedPaths) {
+        long minStart = Long.MAX_VALUE;
+        long maxEnd = -1L;
+        long sumBytes = 0L;
+        for (org.apache.parquet.hadoop.metadata.ColumnChunkMetaData col : block.getColumns()) {
+          if (!requestedPaths.contains(col.getPath())) {
+            continue;
+          }
+          long start = col.getStartingPos();
+          long size = col.getTotalSize();
+          if (start < 0 || size <= 0) {
+            continue;
+          }
+          long end = start + size;
+          if (start < minStart) {
+            minStart = start;
+          }
+          if (end > maxEnd) {
+            maxEnd = end;
+          }
+          sumBytes += size;
+        }
+        if (maxEnd <= minStart) {
+          return null;
+        }
+        long span = maxEnd - minStart;
+        if (span < ROW_GROUP_PREFETCH_MIN_BYTES || span > WHOLE_FILE_BUFFER_MAX_BYTES) {
+          return null;
+        }
+        if (sumBytes * 4 < span * 3) {
+          return null;
+        }
+        return new long[] {minStart, span};
+      }
+
+      private static byte[] acquireWholeFileBuffer(int fileLen) {
+        if (fileLen < WHOLE_FILE_BUFFER_POOL_MIN_BYTES) {
+          return new byte[fileLen];
+        }
+        synchronized (WHOLE_FILE_BUFFER_POOL) {
+          while (!WHOLE_FILE_BUFFER_POOL.isEmpty()) {
+            byte[] buf = WHOLE_FILE_BUFFER_POOL.pollFirst().get();
+            if (buf != null && buf.length >= fileLen) {
+              return buf;
+            }
+          }
+        }
+        return new byte[WHOLE_FILE_BUFFER_MAX_BYTES];
+      }
+
+      private static void releaseWholeFileBuffer(@Nullable byte[] buf) {
+        if (buf == null || buf.length != WHOLE_FILE_BUFFER_MAX_BYTES) {
+          return;
+        }
+        synchronized (WHOLE_FILE_BUFFER_POOL) {
+          if (WHOLE_FILE_BUFFER_POOL.size() < WHOLE_FILE_BUFFER_MAX_PERMITS) {
+            WHOLE_FILE_BUFFER_POOL.addFirst(new java.lang.ref.SoftReference<>(buf));
+          }
+        }
+      }
+
+      private static final Cache<FooterCacheKey, ParquetFooterSummary> FOOTER_CACHE =
+          CacheBuilder.newBuilder().maximumSize(4096).softValues().build();
 
       private @Nullable final SerializableConfiguration configuration;
 
       private final SerializableFunction<GenericRecord, T> parseFn;
+
+      private transient @Nullable AvroReadSupport<GenericRecord> cachedReadSupport;
+      private transient @Nullable AvroReadSupport<GenericRecord> cachedGenericReadSupport;
+      private transient boolean canUseGenericDefault;
+      private transient @Nullable String lastCheckedAvroSchema;
+      private transient boolean lastCheckedAvroSchemaIsGeneric;
+      private transient @Nullable ParquetReadOptions cachedOptions;
+      private transient @Nullable ParquetReadOptions cachedMetadataOptions;
+
+      private static final class FooterCacheKey {
+        private final String resourceId;
+        private final long sizeBytes;
+        private final long lastModifiedMillis;
+
+        FooterCacheKey(String resourceId, long sizeBytes, long lastModifiedMillis) {
+          this.resourceId = resourceId;
+          this.sizeBytes = sizeBytes;
+          this.lastModifiedMillis = lastModifiedMillis;
+        }
+
+        @Override
+        public boolean equals(@Nullable Object o) {
+          if (this == o) {
+            return true;
+          }
+          if (!(o instanceof FooterCacheKey)) {
+            return false;
+          }
+          FooterCacheKey that = (FooterCacheKey) o;
+          return sizeBytes == that.sizeBytes
+              && lastModifiedMillis == that.lastModifiedMillis
+              && resourceId.equals(that.resourceId);
+        }
+
+        @Override
+        public int hashCode() {
+          return Objects.hash(resourceId, sizeBytes, lastModifiedMillis);
+        }
+      }
+
+      private static final class ParquetFooterSummary {
+        final long[] blockByteSizes;
+        final long[] blockRowCounts;
+        // Exact trailing (footerLen + 8) bytes of the file so subsequent opens on the same worker
+        // skip the footer HTTP Range GET (typically 2-8 KiB vs 64 KiB tail fetch).
+        final @Nullable byte[] footerTail;
+        final long footerTailStart;
+
+        ParquetFooterSummary(
+            List<BlockMetaData> rowGroups, @Nullable byte[] footerTail, long footerTailStart) {
+          int n = rowGroups.size();
+          this.blockByteSizes = new long[n];
+          this.blockRowCounts = new long[n];
+          for (int i = 0; i < n; i++) {
+            BlockMetaData block = rowGroups.get(i);
+            this.blockByteSizes[i] = block.getTotalByteSize();
+            this.blockRowCounts[i] = block.getRowCount();
+          }
+          this.footerTail = footerTail;
+          this.footerTailStart = footerTailStart;
+        }
+      }
 
       SplitReadFn(
           GenericData model,
@@ -755,9 +935,198 @@ public class ParquetIO {
         this.configuration = configuration;
       }
 
-      private ParquetFileReader getParquetFileReader(ReadableFile file) throws Exception {
-        ParquetReadOptions options = HadoopReadOptions.builder(getConfWithModelClass()).build();
-        return ParquetFileReader.open(new BeamParquetInputFile(file.openSeekable()), options);
+      @Setup
+      public void setup() throws Exception {
+        ensureInitialized();
+      }
+
+      private void ensureInitialized() throws ReflectiveOperationException {
+        if (cachedOptions != null) {
+          return;
+        }
+        GenericData model = buildModelObject(modelClass);
+        Configuration baseConf = SerializableConfiguration.newConfiguration(configuration);
+        if (model != null
+            && (model.getClass() == GenericData.class || model.getClass() == SpecificData.class)) {
+          baseConf.setBoolean(AvroReadSupport.AVRO_COMPATIBILITY, true);
+        } else {
+          baseConf.setBoolean(AvroReadSupport.AVRO_COMPATIBILITY, false);
+        }
+        ParquetReadOptions metadataOptions = HadoopReadOptions.builder(baseConf).build();
+        Configuration readConf = new Configuration(baseConf);
+        Schema parsedRequestSchema = null;
+        if (requestSchemaString != null) {
+          parsedRequestSchema = new Schema.Parser().parse(requestSchemaString);
+          AvroReadSupport.setRequestedProjection(readConf, parsedRequestSchema);
+        }
+        boolean defaultModel =
+            model == null && baseConf.get(AvroReadSupport.AVRO_DATA_SUPPLIER) == null;
+        if (defaultModel
+            && parsedRequestSchema != null
+            && !hasSpecificClass(
+                parsedRequestSchema,
+                java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()))) {
+          // Avoid AvroReadSupport's SpecificDataSupplier fallback when no generated SpecificRecord
+          // class exists for the requested schema (keeps AVRO_COMPATIBILITY=false above).
+          this.cachedReadSupport = new AvroReadSupport<>(GenericData.get());
+          this.canUseGenericDefault = false;
+        } else {
+          this.cachedReadSupport = new AvroReadSupport<>(model);
+          this.canUseGenericDefault = defaultModel && parsedRequestSchema == null;
+          if (this.canUseGenericDefault) {
+            this.cachedGenericReadSupport = new AvroReadSupport<>(GenericData.get());
+          }
+        }
+        this.cachedMetadataOptions = metadataOptions;
+        this.cachedOptions = HadoopReadOptions.builder(readConf).build();
+      }
+
+      private static boolean hasSpecificClass(Schema schema, java.util.Set<Schema> seen) {
+        if (schema == null || !seen.add(schema)) {
+          return false;
+        }
+        switch (schema.getType()) {
+          case RECORD:
+            if (SpecificData.get().getClass(schema) != null) {
+              return true;
+            }
+            for (Schema.Field field : schema.getFields()) {
+              if (hasSpecificClass(field.schema(), seen)) {
+                return true;
+              }
+            }
+            return false;
+          case ENUM:
+          case FIXED:
+            return SpecificData.get().getClass(schema) != null;
+          case ARRAY:
+            return hasSpecificClass(schema.getElementType(), seen);
+          case MAP:
+            return hasSpecificClass(schema.getValueType(), seen);
+          case UNION:
+            for (Schema branch : schema.getTypes()) {
+              if (hasSpecificClass(branch, seen)) {
+                return true;
+              }
+            }
+            return false;
+          default:
+            return false;
+        }
+      }
+
+      private static FooterCacheKey footerCacheKey(ReadableFile file) {
+        return new FooterCacheKey(
+            file.getMetadata().resourceId().toString(),
+            file.getMetadata().sizeBytes(),
+            file.getMetadata().lastModifiedMillis());
+      }
+
+      private ParquetFooterSummary getFooterSummary(ReadableFile file) throws Exception {
+        FooterCacheKey key = footerCacheKey(file);
+        ParquetFooterSummary cached = FOOTER_CACHE.getIfPresent(key);
+        if (cached != null) {
+          return cached;
+        }
+        ensureInitialized();
+        SeekableByteChannel channel = file.openSeekable();
+        BeamParquetInputFile inputFile = new BeamParquetInputFile(channel);
+        try (ParquetFileReader reader = ParquetFileReader.open(inputFile, cachedMetadataOptions)) {
+          byte[] tail = inputFile.extractFooterTail();
+          long tailStart = tail != null ? inputFile.getLength() - tail.length : -1L;
+          ParquetFooterSummary summary =
+              new ParquetFooterSummary(reader.getRowGroups(), tail, tailStart);
+          FOOTER_CACHE.put(key, summary);
+          return summary;
+        } catch (Throwable t) {
+          try {
+            channel.close();
+          } catch (IOException suppressed) {
+            t.addSuppressed(suppressed);
+          }
+          throw t;
+        }
+      }
+
+      private ParquetFileReader openReaderWithCachedFooter(
+          ReadableFile file,
+          ParquetReadOptions options,
+          OffsetRange restriction,
+          boolean[] acquiredWholeFilePermit,
+          byte[][] borrowedWholeFileBuf,
+          BeamParquetInputFile[] inputFileOut)
+          throws IOException {
+        FooterCacheKey key = footerCacheKey(file);
+        ParquetFooterSummary cached = FOOTER_CACHE.getIfPresent(key);
+        SeekableByteChannel channel = file.openSeekable();
+        boolean permitHeld = false;
+        byte[] pooledBuf = null;
+        try {
+          BeamParquetInputFile inputFile;
+          long fileSize = file.getMetadata().sizeBytes();
+          boolean fullFileRestriction =
+              restriction.getFrom() == 0
+                  && (cached == null || restriction.getTo() >= cached.blockByteSizes.length);
+          if (shouldBufferWholeFile(requestSchemaString, options, fullFileRestriction, fileSize)
+              && Runtime.getRuntime().maxMemory() >= WHOLE_FILE_BUFFER_MIN_HEAP_BYTES
+              && WHOLE_FILE_BUFFER_PERMITS.tryAcquire()) {
+            permitHeld = true;
+            int fileLen = (int) fileSize;
+            byte[] fullBytes = acquireWholeFileBuffer(fileLen);
+            pooledBuf = fullBytes;
+            ByteBuffer bb = ByteBuffer.wrap(fullBytes, 0, fileLen);
+            while (bb.hasRemaining()) {
+              int n = channel.read(bb);
+              if (n < 0) {
+                break;
+              }
+            }
+            if (bb.position() == fileLen) {
+              inputFile = new BeamParquetInputFile(channel, fullBytes, 0L, fileLen);
+            } else {
+              releaseWholeFileBuffer(fullBytes);
+              pooledBuf = null;
+              WHOLE_FILE_BUFFER_PERMITS.release();
+              permitHeld = false;
+              channel.position(0L);
+              inputFile =
+                  (cached != null && cached.footerTail != null)
+                      ? new BeamParquetInputFile(
+                          channel, cached.footerTail, cached.footerTailStart)
+                      : new BeamParquetInputFile(channel);
+            }
+          } else if (cached != null && cached.footerTail != null) {
+            inputFile = new BeamParquetInputFile(channel, cached.footerTail, cached.footerTailStart);
+          } else {
+            inputFile = new BeamParquetInputFile(channel);
+          }
+          ParquetFileReader reader = ParquetFileReader.open(inputFile, options);
+          if (cached == null || cached.footerTail == null) {
+            byte[] tail = inputFile.extractFooterTail();
+            if (tail != null) {
+              long tailStart = inputFile.getLength() - tail.length;
+              FOOTER_CACHE.put(
+                  key, new ParquetFooterSummary(reader.getRowGroups(), tail, tailStart));
+            }
+          }
+          acquiredWholeFilePermit[0] = permitHeld;
+          borrowedWholeFileBuf[0] = pooledBuf;
+          inputFileOut[0] = inputFile;
+          return reader;
+        } catch (Throwable t) {
+          if (pooledBuf != null) {
+            releaseWholeFileBuffer(pooledBuf);
+          }
+          if (permitHeld) {
+            WHOLE_FILE_BUFFER_PERMITS.release();
+          }
+          try {
+            channel.close();
+          } catch (IOException suppressed) {
+            t.addSuppressed(suppressed);
+          }
+          throw t;
+        }
       }
 
       @ProcessElement
@@ -770,24 +1139,49 @@ public class ParquetIO {
             "start {} to {}",
             tracker.currentRestriction().getFrom(),
             tracker.currentRestriction().getTo());
-        Configuration conf = getConfWithModelClass();
-        GenericData model = null;
-        if (modelClass != null) {
-          model = (GenericData) modelClass.getMethod("get").invoke(null);
-        }
-        AvroReadSupport<GenericRecord> readSupport = new AvroReadSupport<>(model);
-        if (requestSchemaString != null) {
-          AvroReadSupport.setRequestedProjection(
-              conf, new Schema.Parser().parse(requestSchemaString));
-        }
-        ParquetReadOptions options = HadoopReadOptions.builder(conf).build();
+        ensureInitialized();
+        AvroReadSupport<GenericRecord> readSupport = cachedReadSupport;
+        ParquetReadOptions options = cachedOptions;
+        boolean[] acquiredWholeFilePermit = new boolean[1];
+        byte[][] borrowedWholeFileBuf = new byte[1][];
+        BeamParquetInputFile[] inputFileOut = new BeamParquetInputFile[1];
         try (ParquetFileReader reader =
-            ParquetFileReader.open(new BeamParquetInputFile(file.openSeekable()), options)) {
+            openReaderWithCachedFooter(
+                file,
+                options,
+                tracker.currentRestriction(),
+                acquiredWholeFilePermit,
+                borrowedWholeFileBuf,
+                inputFileOut)) {
           Filter filter = checkNotNull(options.getRecordFilter(), "filter");
           Configuration hadoopConf = ((HadoopReadOptions) options).getConf();
           FileMetaData parquetFileMetadata = reader.getFooter().getFileMetaData();
           MessageType fileSchema = parquetFileMetadata.getSchema();
           Map<String, String> fileMetadata = parquetFileMetadata.getKeyValueMetaData();
+          if (canUseGenericDefault && cachedGenericReadSupport != null) {
+            String avroSchemaStr = fileMetadata.get("parquet.avro.schema");
+            if (avroSchemaStr != null) {
+              boolean isGeneric;
+              if (avroSchemaStr.equals(lastCheckedAvroSchema)) {
+                isGeneric = lastCheckedAvroSchemaIsGeneric;
+              } else {
+                try {
+                  Schema parsed = new Schema.Parser().parse(avroSchemaStr);
+                  isGeneric =
+                      !hasSpecificClass(
+                          parsed,
+                          java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+                } catch (RuntimeException e) {
+                  isGeneric = false;
+                }
+                lastCheckedAvroSchema = avroSchemaStr;
+                lastCheckedAvroSchemaIsGeneric = isGeneric;
+              }
+              if (isGeneric) {
+                readSupport = cachedGenericReadSupport;
+              }
+            }
+          }
           ReadSupport.ReadContext readContext =
               readSupport.init(
                   new InitContext(
@@ -805,13 +1199,54 @@ public class ParquetIO {
           for (int i = 0; i < currentBlock; i++) {
             reader.skipNextRowGroup();
           }
+          Filter activeFilter = options.useRecordFilter() ? filter : FilterCompat.NOOP;
+          boolean hasRecordFilter = FilterCompat.isFilteringRequired(activeFilter);
+          java.util.List<org.apache.parquet.hadoop.metadata.BlockMetaData> rowGroups =
+              reader.getRowGroups();
+          java.util.Set<org.apache.parquet.hadoop.metadata.ColumnPath> requestedPaths = null;
+          if (!acquiredWholeFilePermit[0] && !FilterCompat.isFilteringRequired(filter)) {
+            requestedPaths = new java.util.HashSet<>();
+            for (String[] path : readContext.getRequestedSchema().getPaths()) {
+              requestedPaths.add(org.apache.parquet.hadoop.metadata.ColumnPath.get(path));
+            }
+          }
           while (tracker.tryClaim(currentBlock)) {
-            PageReadStore pages = reader.readNextRowGroup();
+            byte[] rgBuf = null;
+            boolean rgPermit = false;
+            PageReadStore pages;
+            try {
+              if (requestedPaths != null
+                  && inputFileOut[0] != null
+                  && currentBlock < rowGroups.size()
+                  && Runtime.getRuntime().maxMemory() >= WHOLE_FILE_BUFFER_MIN_HEAP_BYTES) {
+                long[] span =
+                    computeDenseRowGroupSpan(rowGroups.get((int) currentBlock), requestedPaths);
+                if (span != null && WHOLE_FILE_BUFFER_PERMITS.tryAcquire()) {
+                  rgPermit = true;
+                  int spanLen = (int) span[1];
+                  rgBuf = acquireWholeFileBuffer(spanLen);
+                  if (!inputFileOut[0].prefetchRange(span[0], spanLen, rgBuf)) {
+                    releaseWholeFileBuffer(rgBuf);
+                    rgBuf = null;
+                    WHOLE_FILE_BUFFER_PERMITS.release();
+                    rgPermit = false;
+                  }
+                }
+              }
+              pages = reader.readNextRowGroup();
+            } finally {
+              if (rgBuf != null) {
+                inputFileOut[0].clearPrefetchRange(rgBuf);
+                releaseWholeFileBuffer(rgBuf);
+              }
+              if (rgPermit) {
+                WHOLE_FILE_BUFFER_PERMITS.release();
+              }
+            }
             LOG.debug("block {} read in memory. row count = {}", currentBlock, pages.getRowCount());
             currentBlock += 1;
             RecordReader<GenericRecord> recordReader =
-                columnIO.getRecordReader(
-                    pages, recordConverter, options.useRecordFilter() ? filter : FilterCompat.NOOP);
+                columnIO.getRecordReader(pages, recordConverter, activeFilter);
             long currentRow = 0;
             long totalRows = pages.getRowCount();
             while (currentRow < totalRows) {
@@ -836,7 +1271,7 @@ public class ParquetIO {
                       file.toString());
                   continue;
                 }
-                if (recordReader.shouldSkipCurrentRecord()) {
+                if (hasRecordFilter && recordReader.shouldSkipCurrentRecord()) {
                   // this record is being filtered via the filter2 package
                   LOG.debug(
                       "skipping record at {} in block {} in file {}",
@@ -861,6 +1296,14 @@ public class ParquetIO {
                 currentBlock - 1,
                 file.toString());
           }
+        } finally {
+          if (borrowedWholeFileBuf[0] != null) {
+            releaseWholeFileBuffer(borrowedWholeFileBuf[0]);
+            borrowedWholeFileBuf[0] = null;
+          }
+          if (acquiredWholeFilePermit[0]) {
+            WHOLE_FILE_BUFFER_PERMITS.release();
+          }
         }
       }
 
@@ -879,9 +1322,7 @@ public class ParquetIO {
 
       @GetInitialRestriction
       public OffsetRange getInitialRestriction(@Element ReadableFile file) throws Exception {
-        try (ParquetFileReader reader = getParquetFileReader(file)) {
-          return new OffsetRange(0, reader.getRowGroups().size());
-        }
+        return new OffsetRange(0, getFooterSummary(file).blockByteSizes.length);
       }
 
       @SplitRestriction
@@ -890,14 +1331,31 @@ public class ParquetIO {
           OutputReceiver<OffsetRange> out,
           @Element ReadableFile file)
           throws Exception {
-        try (ParquetFileReader reader = getParquetFileReader(file)) {
-          List<BlockMetaData> rowGroups = reader.getRowGroups();
-          for (OffsetRange offsetRange :
-              splitBlockWithLimit(
-                  restriction.getFrom(), restriction.getTo(), rowGroups, SPLIT_LIMIT)) {
-            out.output(offsetRange);
+        ParquetFooterSummary summary = getFooterSummary(file);
+        for (OffsetRange offsetRange :
+            splitBlockSizesWithLimit(
+                restriction.getFrom(), restriction.getTo(), summary.blockByteSizes, SPLIT_LIMIT)) {
+          out.output(offsetRange);
+        }
+      }
+
+      private ArrayList<OffsetRange> splitBlockSizesWithLimit(
+          long start, long end, long[] blockByteSizes, long limit) {
+        ArrayList<OffsetRange> offsetList = new ArrayList<>();
+        long totalSize = 0;
+        long rangeStart = start;
+        for (long rangeEnd = start; rangeEnd < end; rangeEnd++) {
+          totalSize += blockByteSizes[(int) rangeEnd];
+          if (totalSize >= limit) {
+            offsetList.add(new OffsetRange(rangeStart, rangeEnd + 1));
+            rangeStart = rangeEnd + 1;
+            totalSize = 0;
           }
         }
+        if (totalSize != 0) {
+          offsetList.add(new OffsetRange(rangeStart, end));
+        }
+        return offsetList;
       }
 
       public ArrayList<OffsetRange> splitBlockWithLimit(
@@ -922,11 +1380,7 @@ public class ParquetIO {
       @NewTracker
       public RestrictionTracker<OffsetRange, Long> newTracker(
           @Restriction OffsetRange restriction, @Element ReadableFile file) throws Exception {
-        CountAndSize recordCountAndSize = getRecordCountAndSize(file, restriction);
-        return new BlockTracker(
-            restriction,
-            Math.round(recordCountAndSize.getSize()),
-            Math.round(recordCountAndSize.getCount()));
+        return new BlockTracker(restriction, 0L, 0L);
       }
 
       @GetRestrictionCoder
@@ -942,16 +1396,15 @@ public class ParquetIO {
 
       private CountAndSize getRecordCountAndSize(ReadableFile file, OffsetRange restriction)
           throws Exception {
-        try (ParquetFileReader reader = getParquetFileReader(file)) {
-          double size = 0;
-          double recordCount = 0;
-          for (long i = restriction.getFrom(); i < restriction.getTo(); i++) {
-            BlockMetaData block = reader.getRowGroups().get((int) i);
-            recordCount += block.getRowCount();
-            size += block.getTotalByteSize();
-          }
-          return CountAndSize.create(recordCount, size);
+        ParquetFooterSummary summary = getFooterSummary(file);
+        double size = 0;
+        double recordCount = 0;
+        for (long i = restriction.getFrom(); i < restriction.getTo(); i++) {
+          int idx = (int) i;
+          recordCount += summary.blockRowCounts[idx];
+          size += summary.blockByteSizes[idx];
         }
+        return CountAndSize.create(recordCount, size);
       }
 
       @AutoValue
@@ -996,31 +1449,294 @@ public class ParquetIO {
     }
 
     public static class BeamParquetInputFile implements InputFile {
+      private static final int TAIL_CACHE_BYTES = 64 * 1024;
       private final SeekableByteChannel seekableByteChannel;
+      private final @Nullable byte[] initialTailBuffer;
+      private final long initialTailStart;
+      private final int initialTailLength;
+      private long cachedLength = -1L;
+      private @Nullable DirectChannelSeekableInputStream lastStream;
 
       public BeamParquetInputFile(SeekableByteChannel seekableByteChannel) {
+        this(seekableByteChannel, null, -1L, 0);
+      }
+
+      BeamParquetInputFile(
+          SeekableByteChannel seekableByteChannel,
+          @Nullable byte[] initialTailBuffer,
+          long initialTailStart) {
+        this(
+            seekableByteChannel,
+            initialTailBuffer,
+            initialTailStart,
+            initialTailBuffer != null ? initialTailBuffer.length : 0);
+      }
+
+      BeamParquetInputFile(
+          SeekableByteChannel seekableByteChannel,
+          @Nullable byte[] initialTailBuffer,
+          long initialTailStart,
+          int initialTailLength) {
         this.seekableByteChannel = seekableByteChannel;
+        this.initialTailBuffer = initialTailBuffer;
+        this.initialTailStart = initialTailStart;
+        this.initialTailLength = initialTailLength;
+      }
+
+      /**
+       * Returns a trimmed copy of the trailing {@code footerLen + 8} bytes if the footer fit inside
+       * the 64 KiB tail read, or {@code null} otherwise.
+       */
+      @Nullable
+      byte[] extractFooterTail() {
+        DirectChannelSeekableInputStream s = this.lastStream;
+        if (s == null || s.tailBuffer == null || s.tailLength < 8 || cachedLength < 0) {
+          return null;
+        }
+        if (s.tailStart + s.tailLength != cachedLength) {
+          return null;
+        }
+        byte[] buf = s.tailBuffer;
+        int off = s.tailLength - 8;
+        int footerLen =
+            (buf[off] & 0xFF)
+                | ((buf[off + 1] & 0xFF) << 8)
+                | ((buf[off + 2] & 0xFF) << 16)
+                | ((buf[off + 3] & 0xFF) << 24);
+        int totalTail = footerLen + 8;
+        if (footerLen <= 0 || totalTail > s.tailLength || totalTail < 8) {
+          return null;
+        }
+        return java.util.Arrays.copyOfRange(buf, s.tailLength - totalTail, s.tailLength);
+      }
+
+      boolean prefetchRange(long start, int len, byte[] buf) throws IOException {
+        DirectChannelSeekableInputStream s = this.lastStream;
+        if (s == null) {
+          return false;
+        }
+        return s.prefetchRange(start, len, buf);
+      }
+
+      void clearPrefetchRange(byte[] expectedBuf) {
+        DirectChannelSeekableInputStream s = this.lastStream;
+        if (s != null) {
+          s.clearPrefetchRange(expectedBuf);
+        }
       }
 
       @Override
       public long getLength() throws IOException {
-        return seekableByteChannel.size();
+        if (cachedLength < 0) {
+          cachedLength = seekableByteChannel.size();
+        }
+        return cachedLength;
       }
 
       @Override
       public SeekableInputStream newStream() {
-        return new DelegatingSeekableInputStream(Channels.newInputStream(seekableByteChannel)) {
+        DirectChannelSeekableInputStream s =
+            new DirectChannelSeekableInputStream(
+                seekableByteChannel, initialTailBuffer, initialTailStart, initialTailLength);
+        this.lastStream = s;
+        return s;
+      }
 
-          @Override
-          public long getPos() throws IOException {
-            return seekableByteChannel.position();
-          }
+      private final class DirectChannelSeekableInputStream extends SeekableInputStream {
+        private final SeekableByteChannel channel;
+        private long pos;
+        private long channelPos;
+        private @Nullable byte[] tailBuffer;
+        private long tailStart = -1L;
+        private int tailLength = 0;
+        private final byte[] singleByte = new byte[1];
 
-          @Override
-          public void seek(long newPos) throws IOException {
-            seekableByteChannel.position(newPos);
+        DirectChannelSeekableInputStream(
+            SeekableByteChannel channel,
+            @Nullable byte[] initialTailBuffer,
+            long initialTailStart,
+            int initialTailLength) {
+          this.channel = channel;
+          if (initialTailBuffer != null && initialTailStart >= 0) {
+            this.tailBuffer = initialTailBuffer;
+            this.tailStart = initialTailStart;
+            this.tailLength = initialTailLength;
           }
-        };
+          try {
+            this.channelPos = channel.position();
+            this.pos =
+                (initialTailBuffer != null && initialTailStart == 0L) ? 0L : this.channelPos;
+          } catch (IOException e) {
+            this.pos = 0L;
+            this.channelPos = 0L;
+          }
+        }
+
+        private void ensureTailLoaded(long fileLen) throws IOException {
+          if (tailBuffer != null || fileLen <= 0) {
+            return;
+          }
+          int toRead = (int) Math.min(fileLen, TAIL_CACHE_BYTES);
+          long start = fileLen - toRead;
+          byte[] buf = new byte[toRead];
+          channel.position(start);
+          ByteBuffer bb = ByteBuffer.wrap(buf);
+          while (bb.hasRemaining()) {
+            int n = channel.read(bb);
+            if (n < 0) {
+              break;
+            }
+          }
+          this.tailBuffer = buf;
+          this.tailStart = start;
+          this.tailLength = bb.position();
+          this.channelPos = start + this.tailLength;
+        }
+
+        private boolean canServeFromTail(long readPos) throws IOException {
+          if (tailBuffer != null) {
+            return readPos >= tailStart && readPos < tailStart + tailLength;
+          }
+          long len = getLength();
+          if (len > 0 && readPos >= Math.max(0L, len - TAIL_CACHE_BYTES) && readPos < len) {
+            ensureTailLoaded(len);
+            return tailBuffer != null && readPos >= tailStart && readPos < tailStart + tailLength;
+          }
+          return false;
+        }
+
+        boolean prefetchRange(long start, int len, byte[] buf) throws IOException {
+          if (channelPos != start) {
+            channel.position(start);
+            channelPos = start;
+          }
+          ByteBuffer bb = ByteBuffer.wrap(buf, 0, len);
+          while (bb.hasRemaining()) {
+            int n = channel.read(bb);
+            if (n < 0) {
+              break;
+            }
+          }
+          channelPos = start + bb.position();
+          if (bb.position() == len) {
+            this.tailBuffer = buf;
+            this.tailStart = start;
+            this.tailLength = len;
+            return true;
+          }
+          return false;
+        }
+
+        void clearPrefetchRange(byte[] expectedBuf) {
+          if (this.tailBuffer == expectedBuf) {
+            this.tailBuffer = null;
+            this.tailStart = -1L;
+            this.tailLength = 0;
+          }
+        }
+
+        private void syncChannelPosition() throws IOException {
+          if (channelPos != pos) {
+            channel.position(pos);
+            channelPos = pos;
+          }
+        }
+
+        @Override
+        public long getPos() {
+          return pos;
+        }
+
+        @Override
+        public void seek(long newPos) {
+          this.pos = newPos;
+        }
+
+        @Override
+        public int read() throws IOException {
+          int n = read(singleByte, 0, 1);
+          return n <= 0 ? -1 : (singleByte[0] & 0xFF);
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+          if (len == 0) {
+            return 0;
+          }
+          if (canServeFromTail(pos)) {
+            int tailOff = (int) (pos - tailStart);
+            int avail = tailLength - tailOff;
+            int toCopy = Math.min(len, avail);
+            System.arraycopy(tailBuffer, tailOff, b, off, toCopy);
+            pos += toCopy;
+            return toCopy;
+          }
+          syncChannelPosition();
+          ByteBuffer bb = ByteBuffer.wrap(b, off, len);
+          int n = channel.read(bb);
+          if (n > 0) {
+            pos += n;
+            channelPos += n;
+          }
+          return n;
+        }
+
+        @Override
+        public int read(ByteBuffer buf) throws IOException {
+          int rem = buf.remaining();
+          if (rem == 0) {
+            return 0;
+          }
+          if (canServeFromTail(pos)) {
+            int tailOff = (int) (pos - tailStart);
+            int avail = tailLength - tailOff;
+            int toCopy = Math.min(rem, avail);
+            buf.put(tailBuffer, tailOff, toCopy);
+            pos += toCopy;
+            return toCopy;
+          }
+          syncChannelPosition();
+          int n = channel.read(buf);
+          if (n > 0) {
+            pos += n;
+            channelPos += n;
+          }
+          return n;
+        }
+
+        @Override
+        public void readFully(byte[] bytes) throws IOException {
+          readFully(bytes, 0, bytes.length);
+        }
+
+        @Override
+        public void readFully(byte[] bytes, int start, int len) throws IOException {
+          int remaining = len;
+          int offset = start;
+          while (remaining > 0) {
+            int n = read(bytes, offset, remaining);
+            if (n < 0) {
+              throw new EOFException("Reached EOF while reading " + len + " bytes");
+            }
+            offset += n;
+            remaining -= n;
+          }
+        }
+
+        @Override
+        public void readFully(ByteBuffer buf) throws IOException {
+          while (buf.hasRemaining()) {
+            int n = read(buf);
+            if (n < 0) {
+              throw new EOFException("Reached EOF while filling ByteBuffer");
+            }
+          }
+        }
+
+        @Override
+        public void close() throws IOException {
+          channel.close();
+        }
       }
     }
   }
@@ -1199,29 +1915,61 @@ public class ParquetIO {
       return toBuilder().setAvroDataModelClass(model.getClass()).build();
     }
 
+    private static final int SINK_OUTPUT_BUFFER_SIZE = 256 * 1024;
     private transient @Nullable ParquetWriter<GenericRecord> writer;
+    private transient @Nullable Schema cachedSchema;
+    private transient @Nullable Configuration cachedConf;
+    private transient @Nullable GenericData cachedDataModel;
+    private transient @Nullable MessageType cachedParquetSchema;
 
     @Override
     public void open(WritableByteChannel channel) throws IOException {
       checkNotNull(getJsonSchema(), "Schema cannot be null");
 
-      Schema schema = new Schema.Parser().parse(getJsonSchema());
+      Schema schema = cachedSchema;
+      if (schema == null) {
+        schema = new Schema.Parser().parse(getJsonSchema());
+        cachedSchema = schema;
+      }
       Class<? extends GenericData> modelClass = getAvroDataModelClass();
-      Configuration conf = SerializableConfiguration.newConfiguration(getConfiguration());
+      Configuration conf = cachedConf;
+      if (conf == null) {
+        conf = SerializableConfiguration.newConfiguration(getConfiguration());
+        cachedConf = conf;
+      }
 
       BeamParquetOutputFile beamParquetOutputFile =
-          new BeamParquetOutputFile(Channels.newOutputStream(channel));
+          new BeamParquetOutputFile(
+              new BufferedOutputStream(Channels.newOutputStream(channel), SINK_OUTPUT_BUFFER_SIZE));
 
-      AvroParquetWriter.Builder<GenericRecord> builder =
-          AvroParquetWriter.<GenericRecord>builder(beamParquetOutputFile)
-              .withSchema(schema)
+      MessageType parquetSchema = cachedParquetSchema;
+      if (parquetSchema == null) {
+        parquetSchema = new org.apache.parquet.avro.AvroSchemaConverter(conf).convert(schema);
+        cachedParquetSchema = parquetSchema;
+      }
+
+      FastAvroParquetWriteSupport.Builder builder =
+          new FastAvroParquetWriteSupport.Builder(beamParquetOutputFile, schema)
+              .withParquetSchema(parquetSchema)
               .withCompressionCodec(getCompressionCodec())
               .withWriteMode(OVERWRITE)
               .withConf(conf)
               .withRowGroupSize(getRowGroupSize())
               .withPageSize(getPageSize())
               .withDictionaryEncoding(getEnableDictionary())
-              .withBloomFilterEnabled(getEnableBloomFilter());
+              .withBloomFilterEnabled(getEnableBloomFilter())
+              .withAllocator(PooledHeapByteBufferAllocator.INSTANCE);
+
+      if (getCompressionCodec() == CompressionCodecName.ZSTD
+          && conf.getInt(ZstandardCodec.PARQUET_COMPRESS_ZSTD_WORKERS, 0) == 0
+          && ZstdSupport.isAvailable()) {
+        int zstdLevel =
+            conf.getInt(
+                ZstandardCodec.PARQUET_COMPRESS_ZSTD_LEVEL,
+                ZstandardCodec.DEFAULT_PARQUET_COMPRESS_ZSTD_LEVEL);
+        builder =
+            builder.withCodecFactory(new FastZstdCodecFactory(conf, getPageSize(), zstdLevel));
+      }
 
       ValueProvider<Integer> minRowCountProvider = getMinRowCountForPageSizeCheck();
       if (minRowCountProvider != null) {
@@ -1242,12 +1990,17 @@ public class ParquetIO {
       }
 
       if (modelClass != null) {
-        try {
-          builder.withDataModel(buildModelObject(modelClass));
-        } catch (ReflectiveOperationException e) {
-          throw new IOException(
-              "Couldn't set the specified Avro data model " + modelClass.getName(), e);
+        GenericData model = cachedDataModel;
+        if (model == null) {
+          try {
+            model = buildModelObject(modelClass);
+            cachedDataModel = model;
+          } catch (ReflectiveOperationException e) {
+            throw new IOException(
+                "Couldn't set the specified Avro data model " + modelClass.getName(), e);
+          }
         }
+        builder.withDataModel(model);
       }
       this.writer = builder.build();
     }
@@ -1361,6 +2114,330 @@ public class ParquetIO {
 
     /** Enforce singleton pattern, by disallowing construction with {@code new} operator. */
     private GenericRecordPassthroughFn() {}
+  }
+
+  /**
+   * Bounded JVM-wide heap {@link ByteBufferAllocator} using 4 sub-buckets per power of two from 4
+   * KiB to 4 MiB (~8% average internal fragmentation) to avoid repeated zero-filled {@code
+   * byte[]} allocations in Parquet's {@code CapacityByteArrayOutputStream.addSlab} and {@code
+   * ConcatenatingByteBufferCollector}.
+   */
+  @VisibleForTesting
+  static final class PooledHeapByteBufferAllocator implements ByteBufferAllocator {
+    private static final int MIN_SHIFT = 12; // 4 KiB
+    private static final int MAX_SHIFT = 22; // 4 MiB
+    private static final int MIN_SIZE = 1 << MIN_SHIFT;
+    private static final int MAX_SIZE = 1 << MAX_SHIFT;
+    private static final int NUM_BUCKETS = 1 + (MAX_SHIFT - MIN_SHIFT) * 4;
+    private static final int[] BUCKET_SIZES = buildBucketSizes();
+
+    static final PooledHeapByteBufferAllocator INSTANCE =
+        new PooledHeapByteBufferAllocator(defaultMaxPooledBytes());
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private final ConcurrentLinkedQueue<byte[]>[] buckets = new ConcurrentLinkedQueue[NUM_BUCKETS];
+
+    private final AtomicLong pooledBytes = new AtomicLong();
+    private final long maxPooledBytes;
+
+    PooledHeapByteBufferAllocator(long maxPooledBytes) {
+      this.maxPooledBytes = maxPooledBytes;
+      for (int i = 0; i < NUM_BUCKETS; i++) {
+        buckets[i] = new ConcurrentLinkedQueue<>();
+      }
+    }
+
+    private static long defaultMaxPooledBytes() {
+      long maxMem = Runtime.getRuntime().maxMemory();
+      return Math.max(32L * 1024 * 1024, Math.min(128L * 1024 * 1024, maxMem / 32));
+    }
+
+    private static int[] buildBucketSizes() {
+      int[] sizes = new int[NUM_BUCKETS];
+      sizes[0] = MIN_SIZE;
+      int idx = 1;
+      for (int shift = MIN_SHIFT; shift < MAX_SHIFT; shift++) {
+        int step = 1 << (shift - 2);
+        int base = 1 << shift;
+        for (int sub = 1; sub <= 4; sub++) {
+          sizes[idx++] = base + sub * step;
+        }
+      }
+      return sizes;
+    }
+
+    @VisibleForTesting
+    static int bucketFor(int size) {
+      if (size <= MIN_SIZE) {
+        return 0;
+      }
+      int msb = 31 - Integer.numberOfLeadingZeros(size - 1);
+      int stepShift = msb - 2;
+      int sub = ((size - 1) >>> stepShift) & 3;
+      return 1 + ((msb - MIN_SHIFT) << 2) + sub;
+    }
+
+    @VisibleForTesting
+    static int bucketSize(int bucket) {
+      return BUCKET_SIZES[bucket];
+    }
+
+    @VisibleForTesting
+    long getPooledBytes() {
+      return pooledBytes.get();
+    }
+
+    @Override
+    public ByteBuffer allocate(int size) {
+      if (size < MIN_SIZE || size > MAX_SIZE) {
+        return ByteBuffer.allocate(size);
+      }
+      int bucket = bucketFor(size);
+      int cap = BUCKET_SIZES[bucket];
+      byte[] arr = buckets[bucket].poll();
+      if (arr != null) {
+        pooledBytes.addAndGet(-cap);
+      } else {
+        arr = new byte[cap];
+      }
+      // Return a slice with capacity() == size while keeping array() == arr and arrayOffset() == 0
+      // so release() recovers the full bucket-sized backing array.
+      return size == cap ? ByteBuffer.wrap(arr) : ByteBuffer.wrap(arr, 0, size).slice();
+    }
+
+    @Override
+    public void release(ByteBuffer b) {
+      if (b == null || !b.hasArray() || b.arrayOffset() != 0) {
+        return;
+      }
+      byte[] arr = b.array();
+      int cap = arr.length;
+      if (cap < MIN_SIZE || cap > MAX_SIZE) {
+        return;
+      }
+      int bucket = bucketFor(cap);
+      if (BUCKET_SIZES[bucket] != cap) {
+        return;
+      }
+      if (pooledBytes.addAndGet(cap) <= maxPooledBytes) {
+        buckets[bucket].offer(arr);
+      } else {
+        pooledBytes.addAndGet(-cap);
+      }
+    }
+
+    @Override
+    public boolean isDirect() {
+      return false;
+    }
+  }
+
+  /**
+   * Isolated helper so {@code com.github.luben.zstd} (a {@code provided} dependency) is only linked
+   * when present on the runtime classpath and ZSTD compression is requested.
+   */
+  private static final class ZstdSupport {
+    private static final boolean AVAILABLE = detect();
+
+    private static boolean detect() {
+      try {
+        Class.forName("com.github.luben.zstd.ZstdCompressCtx");
+        return Helper.probe();
+      } catch (Throwable t) {
+        return false;
+      }
+    }
+
+    static boolean isAvailable() {
+      return AVAILABLE;
+    }
+
+    static long compressBound(int srcLen) {
+      return Helper.compressBound(srcLen);
+    }
+
+    static Object createCtx(int level) {
+      return Helper.createCtx(level);
+    }
+
+    static int compress(Object ctx, byte[] dst, byte[] src, int srcLen) {
+      return Helper.compress(ctx, dst, src, srcLen);
+    }
+
+    static void closeCtx(Object ctx) {
+      Helper.closeCtx(ctx);
+    }
+
+    private static final class Helper {
+      static boolean probe() {
+        return com.github.luben.zstd.Zstd.compressBound(64) > 0;
+      }
+
+      static long compressBound(int srcLen) {
+        return com.github.luben.zstd.Zstd.compressBound(srcLen);
+      }
+
+      static Object createCtx(int level) {
+        return new com.github.luben.zstd.ZstdCompressCtx().setLevel(level);
+      }
+
+      static int compress(Object ctx, byte[] dst, byte[] src, int srcLen) {
+        return ((com.github.luben.zstd.ZstdCompressCtx) ctx)
+            .compressByteArray(dst, 0, dst.length, src, 0, srcLen);
+      }
+
+      static void closeCtx(Object ctx) {
+        ((com.github.luben.zstd.ZstdCompressCtx) ctx).close();
+      }
+    }
+  }
+
+  /**
+   * {@link CompressionCodecFactory} that reuses a single-shot {@code ZstdCompressCtx} across all
+   * pages of a {@link ParquetWriter} (at the exact configured ZSTD level), avoiding {@code
+   * ZstandardCodec}'s per-page {@code ZstdOutputStream} allocation, finalizer registration,
+   * per-byte {@code write(int)} JNI calls on page headers, and redundant {@code flush()} before
+   * {@code close()}. All other codecs and decompressors delegate to {@link CodecFactory}.
+   */
+  private static final class FastZstdCodecFactory implements CompressionCodecFactory {
+    private final CodecFactory delegate;
+    private final int level;
+    private @Nullable FastZstdBytesCompressor zstdCompressor;
+
+    FastZstdCodecFactory(Configuration conf, int pageSize, int level) {
+      this.delegate = new CodecFactory(conf, pageSize);
+      this.level = level;
+    }
+
+    @Override
+    public BytesInputCompressor getCompressor(CompressionCodecName codecName) {
+      if (codecName == CompressionCodecName.ZSTD) {
+        if (zstdCompressor == null) {
+          zstdCompressor = new FastZstdBytesCompressor(delegate, level);
+        }
+        return zstdCompressor;
+      }
+      return delegate.getCompressor(codecName);
+    }
+
+    @Override
+    public BytesInputDecompressor getDecompressor(CompressionCodecName codecName) {
+      return delegate.getDecompressor(codecName);
+    }
+
+    @Override
+    public void release() {
+      try {
+        if (zstdCompressor != null) {
+          zstdCompressor.release();
+          zstdCompressor = null;
+        }
+      } finally {
+        delegate.release();
+      }
+    }
+  }
+
+  private static final class FastZstdBytesCompressor
+      implements CompressionCodecFactory.BytesInputCompressor {
+    private final CodecFactory fallbackFactory;
+    private final int level;
+    private final FixedByteArrayOutputStream gatherStream = new FixedByteArrayOutputStream();
+    private @Nullable Object ctx;
+    private @Nullable byte[] srcBuf;
+    private @Nullable byte[] dstBuf;
+    private boolean closed;
+
+    FastZstdBytesCompressor(CodecFactory fallbackFactory, int level) {
+      this.fallbackFactory = fallbackFactory;
+      this.level = level;
+    }
+
+    @Override
+    public BytesInput compress(BytesInput bytes) throws IOException {
+      long sizeLong = bytes.size();
+      if (sizeLong > Integer.MAX_VALUE) {
+        return fallbackFactory.getCompressor(CompressionCodecName.ZSTD).compress(bytes);
+      }
+      int srcLen = (int) sizeLong;
+      long boundLong = ZstdSupport.compressBound(srcLen);
+      if (boundLong <= 0 || boundLong > Integer.MAX_VALUE) {
+        return fallbackFactory.getCompressor(CompressionCodecName.ZSTD).compress(bytes);
+      }
+      int bound = (int) boundLong;
+      byte[] src = this.srcBuf;
+      if (src == null || src.length < srcLen) {
+        src = new byte[srcLen];
+        this.srcBuf = src;
+      }
+      gatherStream.reset(src);
+      bytes.writeAllTo(gatherStream);
+
+      byte[] dst = this.dstBuf;
+      if (dst == null || dst.length < bound) {
+        dst = new byte[bound];
+        this.dstBuf = dst;
+      }
+      Object c = this.ctx;
+      if (c == null) {
+        c = ZstdSupport.createCtx(level);
+        this.ctx = c;
+      }
+      int compressedLen = ZstdSupport.compress(c, dst, src, srcLen);
+      // Avoid returning a view spanning the entire reusable dst array so BytesInput.toByteArray()
+      // can never alias dst across subsequent compress() calls.
+      if (compressedLen == dst.length) {
+        return BytesInput.from(Arrays.copyOf(dst, compressedLen));
+      }
+      return BytesInput.from(dst, 0, compressedLen);
+    }
+
+    @Override
+    public CompressionCodecName getCodecName() {
+      return CompressionCodecName.ZSTD;
+    }
+
+    @Override
+    public void release() {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      Object c = this.ctx;
+      this.ctx = null;
+      this.srcBuf = null;
+      this.dstBuf = null;
+      this.gatherStream.clear();
+      if (c != null) {
+        ZstdSupport.closeCtx(c);
+      }
+    }
+
+    private static final class FixedByteArrayOutputStream extends OutputStream {
+      private @Nullable byte[] buf;
+      private int pos;
+
+      void reset(byte[] target) {
+        this.buf = target;
+        this.pos = 0;
+      }
+
+      void clear() {
+        this.buf = null;
+        this.pos = 0;
+      }
+
+      @Override
+      public void write(int b) {
+        buf[pos++] = (byte) b;
+      }
+
+      @Override
+      public void write(byte[] b, int off, int len) {
+        System.arraycopy(b, off, buf, pos, len);
+        pos += len;
+      }
+    }
   }
 
   /** Disallow construction of utility class. */

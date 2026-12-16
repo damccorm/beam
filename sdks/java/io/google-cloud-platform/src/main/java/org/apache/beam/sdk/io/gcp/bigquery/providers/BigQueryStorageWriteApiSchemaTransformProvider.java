@@ -42,6 +42,12 @@ import org.apache.beam.sdk.metrics.Metrics;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.Schema.Field;
 import org.apache.beam.sdk.schemas.Schema.FieldType;
+import org.apache.beam.sdk.schemas.Schema.LogicalType;
+import org.apache.beam.sdk.schemas.Schema.TypeName;
+import org.apache.beam.sdk.schemas.logicaltypes.EnumerationType;
+import org.apache.beam.sdk.schemas.logicaltypes.NanosInstant;
+import org.apache.beam.sdk.schemas.logicaltypes.SqlTypes;
+import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransform;
 import org.apache.beam.sdk.schemas.transforms.SchemaTransformProvider;
 import org.apache.beam.sdk.schemas.transforms.TypedSchemaTransformProvider;
@@ -139,7 +145,7 @@ public class BigQueryStorageWriteApiSchemaTransformProvider
     private static class ElementCounterFn<T> extends DoFn<T, T> {
 
       private Counter bqGenericElementCounter;
-      private Long elementsInBundle = 0L;
+      private long elementsInBundle = 0L;
 
       ElementCounterFn(String name) {
         this.bqGenericElementCounter =
@@ -148,14 +154,16 @@ public class BigQueryStorageWriteApiSchemaTransformProvider
 
       @ProcessElement
       public void process(ProcessContext c) {
-        this.elementsInBundle += 1;
+        this.elementsInBundle += 1L;
         c.output(c.element());
       }
 
       @FinishBundle
       public void finish(@SuppressWarnings("unused") FinishBundleContext c) {
-        this.bqGenericElementCounter.inc(this.elementsInBundle);
-        this.elementsInBundle = 0L;
+        if (this.elementsInBundle > 0L) {
+          this.bqGenericElementCounter.inc(this.elementsInBundle);
+          this.elementsInBundle = 0L;
+        }
       }
     }
 
@@ -311,10 +319,22 @@ public class BigQueryStorageWriteApiSchemaTransformProvider
       }
       PortableBigQueryDestinations dynamicDestinations =
           new PortableBigQueryDestinations(rowSchema, configuration);
-      write =
-          write
-              .to(dynamicDestinations)
-              .withFormatFunction(dynamicDestinations.getFilterFormatFunction(fetchNestedRecord));
+      boolean hasRowFilter =
+          configuration.getDrop() != null
+              || configuration.getKeep() != null
+              || configuration.getOnly() != null;
+      if (!fetchNestedRecord
+          && !hasRowFilter
+          && isDirectBeamRowStorageCompatible(rowSchema)) {
+        // Bypass Row -> TableRow -> Proto round-trip and serialize Beam Rows directly to Storage
+        // Write API proto bytes.
+        write = write.to(dynamicDestinations).useBeamSchema();
+      } else {
+        write =
+            write
+                .to(dynamicDestinations)
+                .withFormatFunction(dynamicDestinations.getFilterFormatFunction(fetchNestedRecord));
+      }
 
       if (configuration.getCreateDisposition() != null
           && !configuration.getCreateDisposition().isEmpty()) {
@@ -339,6 +359,74 @@ public class BigQueryStorageWriteApiSchemaTransformProvider
       }
 
       return write;
+    }
+
+    /**
+     * Checks whether {@code schema} can be serialized directly via {@code useBeamSchema()} with
+     * identical BigQuery column types and Storage Write API proto encoding as the {@code
+     * BigQueryUtils.toTableRow} path.
+     */
+    private static boolean isDirectBeamRowStorageCompatible(Schema schema) {
+      if (schema.getFieldCount() == 0) {
+        return false;
+      }
+      for (Field field : schema.getFields()) {
+        if (!isFieldTypeDirectStorageCompatible(field.getType())) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    private static boolean isFieldTypeDirectStorageCompatible(FieldType fieldType) {
+      TypeName typeName = fieldType.getTypeName();
+      switch (typeName) {
+        case BYTE:
+        case INT16:
+        case INT32:
+        case INT64:
+        case FLOAT:
+        case DOUBLE:
+        case STRING:
+        case BOOLEAN:
+        case BYTES:
+          return true;
+        case LOGICAL_TYPE:
+          LogicalType<?, ?> lt = fieldType.getLogicalType();
+          if (lt == null) {
+            return false;
+          }
+          String id = lt.getIdentifier();
+          if (SqlTypes.DATE.getIdentifier().equals(id)
+              || SqlTypes.TIME.getIdentifier().equals(id)
+              || SqlTypes.DATETIME.getIdentifier().equals(id)
+              || SqlTypes.TIMESTAMP.getIdentifier().equals(id)
+              || EnumerationType.IDENTIFIER.equals(id)
+              || NanosInstant.IDENTIFIER.equals(id)) {
+            return true;
+          }
+          if (Timestamp.IDENTIFIER.equals(id)) {
+            Integer arg = lt.getArgument() instanceof Integer ? (Integer) lt.getArgument() : null;
+            return arg != null && arg == 9;
+          }
+          return false;
+        case ARRAY:
+        case ITERABLE:
+          FieldType elemType = fieldType.getCollectionElementType();
+          if (elemType == null
+              || elemType.getTypeName().isCollectionType()
+              || elemType.getTypeName().isMapType()) {
+            return false;
+          }
+          return isFieldTypeDirectStorageCompatible(elemType);
+        case ROW:
+          Schema nested = fieldType.getRowSchema();
+          return nested != null && isDirectBeamRowStorageCompatible(nested);
+        default:
+          // Exclude TypeName.DATETIME (maps to DATETIME vs TIMESTAMP), DECIMAL (BIGNUMERIC vs
+          // NUMERIC), and MAP to preserve 100% identical BigQuery schema & wire behavior.
+          return false;
+      }
     }
 
     /**

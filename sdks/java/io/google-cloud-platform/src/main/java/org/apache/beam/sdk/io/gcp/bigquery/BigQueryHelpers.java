@@ -39,6 +39,8 @@ import com.google.api.services.bigquery.model.TimePartitioning;
 import com.google.cloud.hadoop.util.ApiErrorExtractor;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import com.google.gson.JsonElement;
@@ -474,7 +476,34 @@ public class BigQueryHelpers {
    *
    * <p>If the project id is omitted, the default project id is used.
    */
+  private static final class ParsedTableSpec {
+    final @Nullable String projectId;
+    final String datasetId;
+    final String tableId;
+
+    ParsedTableSpec(@Nullable String projectId, String datasetId, String tableId) {
+      this.projectId = projectId;
+      this.datasetId = datasetId;
+      this.tableId = tableId;
+    }
+
+    TableReference toTableReference() {
+      TableReference ref = new TableReference();
+      // The project id is optional; the API client accepts a null project id but is not annotated.
+      @SuppressWarnings("nullness")
+      TableReference unused = ref.setProjectId(projectId);
+      return ref.setDatasetId(datasetId).setTableId(tableId);
+    }
+  }
+
+  private static final Cache<String, ParsedTableSpec> PARSED_TABLE_SPEC_CACHE =
+      CacheBuilder.newBuilder().maximumSize(1024).build();
+
   public static TableReference parseTableSpec(String tableSpec) {
+    ParsedTableSpec cached = PARSED_TABLE_SPEC_CACHE.getIfPresent(tableSpec);
+    if (cached != null) {
+      return cached.toTableReference();
+    }
     Matcher match = BigQueryIO.TABLE_SPEC.matcher(tableSpec);
     if (!match.matches()) {
       throw invalidTableSpec(tableSpec);
@@ -544,11 +573,9 @@ public class BigQueryHelpers {
       throw invalidTableSpec(tableSpec);
     }
 
-    TableReference ref = new TableReference();
-    // The project id is optional; the API client accepts a null project id but is not annotated.
-    @SuppressWarnings("nullness")
-    TableReference unused = ref.setProjectId(project);
-    return ref.setDatasetId(dataset).setTableId(table);
+    ParsedTableSpec parsed = new ParsedTableSpec(project, dataset, table);
+    PARSED_TABLE_SPEC_CACHE.put(tableSpec, parsed);
+    return parsed.toTableReference();
   }
 
   private static IllegalArgumentException invalidTableSpec(String tableSpec) {

@@ -518,6 +518,91 @@ public class BigQueryServicesImplTest {
     verifyAllResponsesAreRead();
   }
 
+  /**
+   * Tests that {@link BigQueryServicesImpl.JobServiceImpl#pollJob} uses {@code pollBackoff} for
+   * healthy RUNNING responses, switches to {@code errorBackoff} on transient {@link IOException}s,
+   * and resets {@code errorBackoff} once a subsequent poll succeeds.
+   */
+  @Test
+  public void testPollJobUsesSeparateErrorBackoffAndResets()
+      throws IOException, InterruptedException {
+    Job runningJob = new Job().setStatus(new JobStatus().setState("RUNNING"));
+    Job doneJob = new Job().setStatus(new JobStatus().setState("DONE"));
+
+    setupMockResponses(
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(runningJob));
+        },
+        response -> {
+          when(response.getStatusCode()).thenReturn(403);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent())
+              .thenReturn(toStream(errorWithReasonAndStatus("rateLimitExceeded", 403)));
+        },
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(runningJob));
+        },
+        response -> {
+          when(response.getStatusCode()).thenReturn(403);
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getContent())
+              .thenReturn(toStream(errorWithReasonAndStatus("rateLimitExceeded", 403)));
+        },
+        response -> {
+          when(response.getContentType()).thenReturn(Json.MEDIA_TYPE);
+          when(response.getStatusCode()).thenReturn(200);
+          when(response.getContent()).thenReturn(toStream(doneJob));
+        });
+
+    List<Long> sleeps = new ArrayList<>();
+    Sleeper recordingSleeper = sleeps::add;
+    BackOff pollBackoff =
+        new BackOff() {
+          @Override
+          public void reset() {}
+
+          @Override
+          public long nextBackOffMillis() {
+            return 5_000L;
+          }
+        };
+    int[] errorResets = new int[1];
+    BackOff errorBackoff =
+        new BackOff() {
+          long cur = 10_000L;
+
+          @Override
+          public void reset() {
+            errorResets[0]++;
+            cur = 10_000L;
+          }
+
+          @Override
+          public long nextBackOffMillis() {
+            long out = cur;
+            cur *= 2;
+            return out;
+          }
+        };
+
+    BigQueryServicesImpl.JobServiceImpl jobService =
+        new BigQueryServicesImpl.JobServiceImpl(bigquery);
+    JobReference jobRef = new JobReference().setProjectId("projectId").setJobId("jobId");
+    Job job = jobService.pollJob(jobRef, recordingSleeper, pollBackoff, errorBackoff);
+
+    assertEquals(doneJob, job);
+    assertEquals(java.util.Arrays.asList(5_000L, 10_000L, 5_000L, 10_000L), sleeps);
+    assertEquals(2, errorResets[0]);
+    assertEquals(
+        org.joda.time.Duration.standardSeconds(5),
+        BigQueryServicesImpl.MAX_JOB_STATUS_POLL_BACKOFF);
+    verifyAllResponsesAreRead();
+  }
+
   @Test
   public void testGetJobSucceeds() throws Exception {
     Job testJob = new Job();

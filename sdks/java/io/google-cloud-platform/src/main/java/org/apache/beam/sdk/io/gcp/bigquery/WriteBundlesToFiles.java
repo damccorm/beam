@@ -65,6 +65,8 @@ class WriteBundlesToFiles<DestinationT extends @NonNull Object, ElementT>
   // Map from tablespec to a writer for that table.
   private transient @Nullable Map<DestinationT, BigQueryRowWriter<ElementT>> writers = null;
   private transient @Nullable Map<DestinationT, BoundedWindow> writerWindows = null;
+  private transient @Nullable DestinationT lastDestination = null;
+  private transient @Nullable BigQueryRowWriter<ElementT> lastWriter = null;
 
   private final PCollectionView<String> tempFilePrefixView;
   private final TupleTag<KV<ShardedKey<DestinationT>, ElementT>> unwrittenRecordsTag;
@@ -187,6 +189,8 @@ class WriteBundlesToFiles<DestinationT extends @NonNull Object, ElementT>
     // bundles.
     this.writerWindows = Maps.newHashMap();
     this.writers = Maps.newHashMap();
+    this.lastDestination = null;
+    this.lastWriter = null;
     this.spilledShardNumber = ThreadLocalRandom.current().nextInt(SPILLED_RECORD_SHARDING_FACTOR);
   }
 
@@ -200,38 +204,49 @@ class WriteBundlesToFiles<DestinationT extends @NonNull Object, ElementT>
         rowWriterFactory.createRowWriter(tempFilePrefix, destination);
     writerWindows.put(destination, window);
     writers.put(destination, writer);
+    this.lastDestination = destination;
+    this.lastWriter = writer;
     return writer;
   }
 
   @ProcessElement
+  @SuppressWarnings("ReferenceEquality")
   public void processElement(
       ProcessContext c,
       @Element KV<DestinationT, ElementT> element,
       BoundedWindow window,
       MultiOutputReceiver outputReceiver)
       throws Exception {
-    Map<DestinationT, BigQueryRowWriter<ElementT>> writers =
-        Preconditions.checkStateNotNull(this.writers);
-    String tempFilePrefix = c.sideInput(tempFilePrefixView);
-    DestinationT destination = c.element().getKey();
+    DestinationT destination = element.getKey();
 
     BigQueryRowWriter<ElementT> writer;
-    if (writers.containsKey(destination)) {
-      writer = writers.get(destination);
+    if (lastWriter != null
+        && lastDestination != null
+        && (destination == lastDestination || destination.equals(lastDestination))) {
+      writer = lastWriter;
     } else {
-      // Only create a new writer if we have fewer than maxNumWritersPerBundle already in this
-      // bundle.
-      if (writers.size() <= maxNumWritersPerBundle) {
-        writer = createAndInsertWriter(destination, tempFilePrefix, window);
+      Map<DestinationT, BigQueryRowWriter<ElementT>> writers =
+          Preconditions.checkStateNotNull(this.writers);
+      writer = writers.get(destination);
+      if (writer != null) {
+        this.lastDestination = destination;
+        this.lastWriter = writer;
       } else {
-        // This means that we already had too many writers open in this bundle. "spill" this record
-        // into the output. It will be grouped and written to a file in a subsequent stage.
-        c.output(
-            unwrittenRecordsTag,
-            KV.of(
-                ShardedKey.of(destination, ++spilledShardNumber % SPILLED_RECORD_SHARDING_FACTOR),
-                element.getValue()));
-        return;
+        // Only create a new writer if we have fewer than maxNumWritersPerBundle already in this
+        // bundle.
+        if (writers.size() <= maxNumWritersPerBundle) {
+          String tempFilePrefix = c.sideInput(tempFilePrefixView);
+          writer = createAndInsertWriter(destination, tempFilePrefix, window);
+        } else {
+          // This means that we already had too many writers open in this bundle. "spill" this
+          // record into the output. It will be grouped and written to a file in a subsequent stage.
+          c.output(
+              unwrittenRecordsTag,
+              KV.of(
+                  ShardedKey.of(destination, ++spilledShardNumber % SPILLED_RECORD_SHARDING_FACTOR),
+                  element.getValue()));
+          return;
+        }
       }
     }
 
@@ -240,6 +255,7 @@ class WriteBundlesToFiles<DestinationT extends @NonNull Object, ElementT>
       writer.close();
       BigQueryRowWriter.Result result = writer.getResult();
       c.output(new Result<>(result.resourceId.toString(), result.byteSize, destination));
+      String tempFilePrefix = c.sideInput(tempFilePrefixView);
       writer = createAndInsertWriter(destination, tempFilePrefix, window);
     }
 

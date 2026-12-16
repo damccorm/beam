@@ -95,6 +95,8 @@ import org.apache.beam.sdk.coders.SerializableCoder;
 import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.extensions.avro.coders.AvroCoder;
 import org.apache.beam.sdk.extensions.avro.io.AvroSource;
+import org.apache.beam.sdk.extensions.avro.io.FastGenericDatumReader;
+import org.apache.beam.sdk.extensions.avro.io.FastGenericDatumWriter;
 import org.apache.beam.sdk.extensions.gcp.options.GcpOptions;
 import org.apache.beam.sdk.extensions.gcp.util.Transport;
 import org.apache.beam.sdk.extensions.gcp.util.gcsfs.GcsPath;
@@ -657,7 +659,7 @@ public class BigQueryIO {
       GENERIC_RECORD_IDENTITY_FORMATTER = AvroWriteRequest::getElement;
 
   static final SerializableFunction<org.apache.avro.Schema, DatumWriter<GenericRecord>>
-      GENERIC_DATUM_WRITER_FACTORY = schema -> new GenericDatumWriter<>();
+      GENERIC_DATUM_WRITER_FACTORY = schema -> new FastGenericDatumWriter<>(schema);
 
   private static final SerializableFunction<@Nullable TableSchema, org.apache.avro.Schema>
       DEFAULT_AVRO_SCHEMA_FACTORY =
@@ -745,7 +747,9 @@ public class BigQueryIO {
   static class GenericDatumTransformer<T> implements DatumReader<T> {
     private final SerializableFunction<SchemaAndRecord, T> parseFn;
     private final Supplier<TableSchema> tableSchema;
-    private GenericDatumReader<T> reader;
+    private final boolean directTableRow;
+    private @Nullable GenericDatumReader<T> reader;
+    private BigQueryAvroUtils.@Nullable AvroToTableRowDatumReader tableRowReader;
     private org.apache.avro.Schema writerSchema;
 
     public GenericDatumTransformer(
@@ -757,7 +761,14 @@ public class BigQueryIO {
           Suppliers.memoize(
               Suppliers.compose(new TableSchemaFunction(), Suppliers.ofInstance(tableSchema)));
       this.writerSchema = writer;
-      this.reader = new GenericDatumReader<>(this.writerSchema);
+      this.directTableRow = parseFn != null && parseFn.getClass() == TableRowParser.class;
+      if (this.directTableRow) {
+        this.tableRowReader = new BigQueryAvroUtils.AvroToTableRowDatumReader(this.writerSchema);
+        this.reader = null;
+      } else {
+        this.tableRowReader = null;
+        this.reader = new FastGenericDatumReader<>(this.writerSchema);
+      }
     }
 
     @Override
@@ -767,12 +778,21 @@ public class BigQueryIO {
       }
 
       this.writerSchema = schema;
-      this.reader = new GenericDatumReader<>(this.writerSchema);
+      if (this.directTableRow) {
+        checkStateNotNull(this.tableRowReader).setSchema(this.writerSchema);
+      } else {
+        this.reader = new FastGenericDatumReader<>(this.writerSchema);
+      }
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public T read(T reuse, Decoder in) throws IOException {
-      GenericRecord record = (GenericRecord) checkStateNotNull(this.reader.read(reuse, in));
+      if (this.directTableRow) {
+        return (T) checkStateNotNull(this.tableRowReader).read((TableRow) reuse, in);
+      }
+      GenericRecord record =
+          (GenericRecord) checkStateNotNull(checkStateNotNull(this.reader).read(reuse, in));
       return parseFn.apply(new SchemaAndRecord(record, this.tableSchema.get()));
     }
   }

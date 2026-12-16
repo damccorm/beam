@@ -47,6 +47,7 @@ public class PortableBigQueryDestinations extends DynamicDestinations<Row, Strin
   public static final String DESTINATION = "destination";
   public static final String RECORD = "record";
   private @MonotonicNonNull RowStringInterpolator interpolator = null;
+  private final @Nullable String staticDestination;
   private final @Nullable List<String> primaryKey;
   private final RowFilter rowFilter;
   private final @Nullable List<String> clusteringFields;
@@ -55,8 +56,16 @@ public class PortableBigQueryDestinations extends DynamicDestinations<Row, Strin
     this.clusteringFields = configuration.getClusteringFields();
     // DYNAMIC_DESTINATIONS magic string is the old way of doing it for cross-language.
     // In that case, we do no interpolation
-    if (!configuration.getTable().equals(DYNAMIC_DESTINATIONS)) {
-      this.interpolator = new RowStringInterpolator(configuration.getTable(), rowSchema);
+    String table = configuration.getTable();
+    if (!table.equals(DYNAMIC_DESTINATIONS)) {
+      if (table.indexOf('{') < 0) {
+        this.staticDestination = table;
+      } else {
+        this.staticDestination = null;
+        this.interpolator = new RowStringInterpolator(table, rowSchema);
+      }
+    } else {
+      this.staticDestination = null;
     }
     this.primaryKey = configuration.getPrimaryKey();
     RowFilter rf = new RowFilter(rowSchema);
@@ -74,6 +83,9 @@ public class PortableBigQueryDestinations extends DynamicDestinations<Row, Strin
 
   @Override
   public String getDestination(@Nullable ValueInSingleWindow<Row> element) {
+    if (staticDestination != null) {
+      return staticDestination;
+    }
     if (interpolator != null) {
       return interpolator.interpolate(checkArgumentNotNull(element));
     }

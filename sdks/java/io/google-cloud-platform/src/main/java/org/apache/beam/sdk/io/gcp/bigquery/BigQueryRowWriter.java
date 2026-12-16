@@ -20,10 +20,9 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import static com.google.common.base.Preconditions.checkState;
 
 import com.google.api.services.bigquery.model.TableRow;
-import com.google.common.io.CountingOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.channels.Channels;
+import java.nio.ByteBuffer;
 import java.nio.channels.WritableByteChannel;
 import java.util.UUID;
 import org.apache.beam.sdk.io.FileSystems;
@@ -34,10 +33,87 @@ import org.slf4j.LoggerFactory;
 /** Writes {@link TableRow} objects out to a file. Used when doing batch load jobs into BigQuery. */
 abstract class BigQueryRowWriter<T> implements AutoCloseable {
   private static final Logger LOG = LoggerFactory.getLogger(BigQueryRowWriter.class);
+  private static final int OUTPUT_BUFFER_SIZE = 262144;
+
+  /**
+   * Unsynchronized buffered {@link OutputStream} that writes directly to a {@link
+   * WritableByteChannel} and tracks total bytes written without per-write monitor locks or
+   * intermediate {@code Channels.newOutputStream} wrapping.
+   */
+  private static final class ChannelBufferedCountingOutputStream extends OutputStream {
+    private final WritableByteChannel channel;
+    private final byte[] buf;
+    private final ByteBuffer bb;
+    private int pos = 0;
+    private long totalBytes = 0;
+
+    ChannelBufferedCountingOutputStream(WritableByteChannel channel, int bufferSize) {
+      this.channel = channel;
+      this.buf = new byte[bufferSize];
+      this.bb = ByteBuffer.wrap(this.buf);
+    }
+
+    private void flushBuffer() throws IOException {
+      if (pos > 0) {
+        bb.clear();
+        bb.limit(pos);
+        while (bb.hasRemaining()) {
+          channel.write(bb);
+        }
+        pos = 0;
+      }
+    }
+
+    @Override
+    public void write(int b) throws IOException {
+      if (pos >= buf.length) {
+        flushBuffer();
+      }
+      buf[pos++] = (byte) b;
+      totalBytes++;
+    }
+
+    @Override
+    public void write(byte[] b, int off, int len) throws IOException {
+      if (len <= 0) {
+        return;
+      }
+      totalBytes += len;
+      if (len <= buf.length - pos) {
+        System.arraycopy(b, off, buf, pos, len);
+        pos += len;
+        return;
+      }
+      flushBuffer();
+      if (len >= buf.length) {
+        ByteBuffer src = ByteBuffer.wrap(b, off, len);
+        while (src.hasRemaining()) {
+          channel.write(src);
+        }
+      } else {
+        System.arraycopy(b, off, buf, 0, len);
+        pos = len;
+      }
+    }
+
+    @Override
+    public void flush() throws IOException {
+      flushBuffer();
+    }
+
+    @Override
+    public void close() throws IOException {
+      flushBuffer();
+    }
+
+    long getCount() {
+      return totalBytes;
+    }
+  }
 
   private ResourceId resourceId;
   private WritableByteChannel channel;
-  private CountingOutputStream out;
+  private ChannelBufferedCountingOutputStream out;
 
   private boolean isClosed = false;
 
@@ -56,7 +132,7 @@ abstract class BigQueryRowWriter<T> implements AutoCloseable {
     resourceId = FileSystems.matchNewResource(basename + uId, false);
     LOG.info("Opening {} to {}.", this.getClass().getSimpleName(), resourceId);
     channel = FileSystems.create(resourceId, mimeType);
-    out = new CountingOutputStream(Channels.newOutputStream(channel));
+    out = new ChannelBufferedCountingOutputStream(channel, OUTPUT_BUFFER_SIZE);
   }
 
   protected OutputStream getOutputStream() {
@@ -73,7 +149,11 @@ abstract class BigQueryRowWriter<T> implements AutoCloseable {
   public void close() throws IOException {
     checkState(!isClosed, "Already closed");
     isClosed = true;
-    channel.close();
+    try {
+      out.close();
+    } finally {
+      channel.close();
+    }
   }
 
   Result getResult() {

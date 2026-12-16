@@ -32,6 +32,7 @@ import org.apache.beam.sdk.values.KV;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.ValueInSingleWindow;
 import org.checkerframework.checker.nullness.qual.NonNull;
+import org.checkerframework.checker.nullness.qual.Nullable;
 import org.joda.time.Instant;
 
 /**
@@ -53,6 +54,11 @@ public class PrepareWrite<InputT, DestinationT extends @NonNull Object, OutputT>
 
   @Override
   public PCollection<KV<DestinationT, OutputT>> expand(PCollection<InputT> input) {
+    if (DynamicDestinationsHelpers.isConstantDestination(dynamicDestinations)
+        && dynamicDestinations.getSideInputs().isEmpty()) {
+      return input.apply(
+          ParDo.of(new ConstantDestinationDoFn<>(dynamicDestinations, formatFunction)));
+    }
     return input.apply(
         ParDo.of(
                 new DoFn<InputT, KV<DestinationT, OutputT>>() {
@@ -85,5 +91,48 @@ public class PrepareWrite<InputT, DestinationT extends @NonNull Object, OutputT>
                   }
                 })
             .withSideInputs(dynamicDestinations.getSideInputs()));
+  }
+
+  /**
+   * Lean {@link DoFn} for constant destinations with no side inputs: avoids per-element {@link
+   * ProcessContext}, window/pane observation, {@link ValueInSingleWindow} allocation, {@code
+   * setSideInputAccessorFromProcessContext}, and repeated destination resolution.
+   */
+  private static final class ConstantDestinationDoFn<
+          InputT, DestinationT extends @NonNull Object, OutputT>
+      extends DoFn<InputT, KV<DestinationT, OutputT>> {
+    private final DynamicDestinations<InputT, DestinationT> dynamicDestinations;
+    private final SerializableFunction<InputT, OutputT> formatFunction;
+    private transient @Nullable DestinationT cachedDestination;
+
+    ConstantDestinationDoFn(
+        DynamicDestinations<InputT, DestinationT> dynamicDestinations,
+        SerializableFunction<InputT, OutputT> formatFunction) {
+      this.dynamicDestinations = dynamicDestinations;
+      this.formatFunction = formatFunction;
+    }
+
+    @ProcessElement
+    public void processElement(
+        @Element InputT element, OutputReceiver<KV<DestinationT, OutputT>> outputReceiver) {
+      DestinationT tableDestination = cachedDestination;
+      if (tableDestination == null) {
+        tableDestination = dynamicDestinations.getDestination(null);
+        checkArgument(
+            tableDestination != null,
+            "DynamicDestinations.getDestination() may not return null, "
+                + "but %s returned null on element %s",
+            dynamicDestinations,
+            element);
+        cachedDestination = tableDestination;
+      }
+      OutputT outputValue = formatFunction.apply(element);
+      Preconditions.checkArgumentNotNull(
+          outputValue,
+          "formatFunction may not return null, but %s returned null on element %s",
+          formatFunction,
+          element);
+      outputReceiver.output(KV.of(tableDestination, outputValue));
+    }
   }
 }

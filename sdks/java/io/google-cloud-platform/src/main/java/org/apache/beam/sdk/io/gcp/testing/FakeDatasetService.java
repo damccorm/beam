@@ -671,7 +671,7 @@ public class FakeDatasetService implements DatasetService, WriteStreamService, S
       boolean skipInvalidRows,
       boolean ignoreUnknownValues,
       boolean ignoreInsertIds,
-      List<ValueInSingleWindow<TableRow>> successfulRows)
+      @Nullable List<ValueInSingleWindow<TableRow>> successfulRows)
       throws IOException, InterruptedException {
     Map<TableRow, List<TableDataInsertAllResponse.InsertErrors>> insertErrors = getInsertErrors();
     synchronized (FakeDatasetService.class) {

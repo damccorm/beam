@@ -19,16 +19,12 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 
 import com.google.api.services.bigquery.model.TableRow;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import org.apache.beam.sdk.coders.Coder;
-import org.apache.beam.sdk.coders.Coder.Context;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.MimeTypes;
 
 /** Writes {@link TableRow} objects out to a file. Used when doing batch load jobs into BigQuery. */
 class TableRowWriter<T> extends BigQueryRowWriter<T> {
-  private static final Coder<TableRow> CODER = TableRowJsonCoder.of();
-  private static final byte[] NEWLINE = "\n".getBytes(StandardCharsets.UTF_8);
+  private static final TableRowJsonCoder CODER = TableRowJsonCoder.of();
 
   private final SerializableFunction<T, TableRow> toRow;
 
@@ -45,7 +41,6 @@ class TableRowWriter<T> extends BigQueryRowWriter<T> {
     } catch (Exception e) {
       throw new BigQueryRowSerializationException(e);
     }
-    CODER.encode(tableRow, getOutputStream(), Context.OUTER);
-    getOutputStream().write(NEWLINE);
+    CODER.encodeWithNewline(tableRow, getOutputStream());
   }
 }

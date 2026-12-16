@@ -30,9 +30,11 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 @VisibleForTesting
 class TableRowInfoCoder<ElementT> extends AtomicCoder<TableRowInfo<ElementT>> {
   private final Coder<ElementT> elementCoder;
+  private final boolean isTableRowJsonCoder;
 
   private TableRowInfoCoder(Coder<ElementT> elementCoder) {
     this.elementCoder = elementCoder;
+    this.isTableRowJsonCoder = elementCoder instanceof TableRowJsonCoder;
   }
 
   public static <ElementT> TableRowInfoCoder<ElementT> of(Coder<ElementT> elementCoder) {
@@ -60,8 +62,13 @@ class TableRowInfoCoder<ElementT> extends AtomicCoder<TableRowInfo<ElementT>> {
   }
 
   @Override
+  @SuppressWarnings("unchecked")
   public TableRowInfo<ElementT> decode(InputStream inStream, Context context) throws IOException {
-    return new TableRowInfo<>(elementCoder.decode(inStream), idCoder.decode(inStream, context));
+    ElementT row =
+        isTableRowJsonCoder
+            ? (ElementT) TableRowJsonCoder.decodeLazy(inStream)
+            : elementCoder.decode(inStream);
+    return new TableRowInfo<>(row, idCoder.decode(inStream, context));
   }
 
   @Override

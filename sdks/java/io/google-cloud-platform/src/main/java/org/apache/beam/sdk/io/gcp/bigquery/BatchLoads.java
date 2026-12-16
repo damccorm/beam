@@ -103,6 +103,19 @@ class BatchLoads<DestinationT, ElementT>
   // save on the cost of shuffling some of this data.
   // Keep in mind that specific runners may decide to run multiple bundles in parallel, based on
   // their own policy.
+  private static <T> PCollection<T> rewindowIntoGlobalDefaultIfNeeded(PCollection<T> input) {
+    if (input
+        .getWindowingStrategy()
+        .equals(org.apache.beam.sdk.values.WindowingStrategy.globalDefault())) {
+      return input;
+    }
+    return input.apply(
+        "rewindowIntoGlobal",
+        Window.<T>into(new GlobalWindows())
+            .triggering(DefaultTrigger.of())
+            .discardingFiredPanes());
+  }
+
   @VisibleForTesting static final int DEFAULT_MAX_NUM_WRITERS_PER_BUNDLE = 20;
 
   @VisibleForTesting
@@ -361,11 +374,7 @@ class BatchLoads<DestinationT, ElementT>
       // performs sharding also batches elements to avoid generating too many tiny files. User
       // trigger is applied right after writes to limit the number of load jobs.
       PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow =
-          input.apply(
-              "rewindowIntoGlobal",
-              Window.<KV<DestinationT, ElementT>>into(new GlobalWindows())
-                  .triggering(DefaultTrigger.of())
-                  .discardingFiredPanes());
+          rewindowIntoGlobalDefaultIfNeeded(input);
       results = writeDynamicallyShardedFilesTriggered(inputInGlobalWindow, tempFilePrefixView);
     }
 
@@ -482,11 +491,7 @@ class BatchLoads<DestinationT, ElementT>
     final PCollectionView<String> tempFilePrefixView =
         createTempFilePrefixView(p, loadJobIdPrefixView);
     PCollection<KV<DestinationT, ElementT>> inputInGlobalWindow =
-        input.apply(
-            "rewindowIntoGlobal",
-            Window.<KV<DestinationT, ElementT>>into(new GlobalWindows())
-                .triggering(DefaultTrigger.of())
-                .discardingFiredPanes());
+        rewindowIntoGlobalDefaultIfNeeded(input);
     PCollection<WriteBundlesToFiles.Result<DestinationT>> results =
         (numFileShards == 0)
             ? writeDynamicallyShardedFilesUntriggered(inputInGlobalWindow, tempFilePrefixView)

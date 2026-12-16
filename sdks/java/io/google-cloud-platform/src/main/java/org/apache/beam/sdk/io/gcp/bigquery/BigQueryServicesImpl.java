@@ -20,16 +20,26 @@ package org.apache.beam.sdk.io.gcp.bigquery;
 import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
 
+import com.fasterxml.jackson.core.JsonEncoding;
 import com.google.api.client.googleapis.json.GoogleJsonError;
 import com.google.api.client.googleapis.json.GoogleJsonResponseException;
 import com.google.api.client.googleapis.services.AbstractGoogleClientRequest;
 import com.google.api.client.http.AbstractInputStreamContent;
+import com.google.api.client.http.HttpContent;
+import com.google.api.client.http.HttpRequest;
 import com.google.api.client.http.HttpRequestInitializer;
+import com.google.api.client.http.HttpResponse;
+import com.google.api.client.http.HttpTransport;
+import com.google.api.client.http.apache.v2.ApacheHttpTransport;
+import com.google.api.client.util.ArrayMap;
 import com.google.api.client.util.BackOff;
 import com.google.api.client.util.BackOffUtils;
 import com.google.api.client.util.ExponentialBackOff;
 import com.google.api.client.util.Sleeper;
 import com.google.api.core.ApiFuture;
+import com.google.api.core.ApiFutureCallback;
+import com.google.api.core.ApiFutures;
+import com.google.api.core.SettableApiFuture;
 import com.google.api.gax.core.FixedCredentialsProvider;
 import com.google.api.gax.core.FixedExecutorProvider;
 import com.google.api.gax.rpc.ApiException;
@@ -73,6 +83,7 @@ import com.google.cloud.bigquery.storage.v1.BigQueryWriteSettings;
 import com.google.cloud.bigquery.storage.v1.ConnectionWorkerPool;
 import com.google.cloud.bigquery.storage.v1.CreateReadSessionRequest;
 import com.google.cloud.bigquery.storage.v1.CreateWriteStreamRequest;
+import com.google.cloud.bigquery.storage.v1.Exceptions;
 import com.google.cloud.bigquery.storage.v1.FinalizeWriteStreamRequest;
 import com.google.cloud.bigquery.storage.v1.FinalizeWriteStreamResponse;
 import com.google.cloud.bigquery.storage.v1.FlushRowsRequest;
@@ -94,6 +105,8 @@ import com.google.cloud.hadoop.util.ChainingHttpRequestInitializer;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
@@ -110,6 +123,7 @@ import io.grpc.Status;
 import io.grpc.Status.Code;
 import io.grpc.protobuf.ProtoUtils;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.time.Instant;
@@ -123,10 +137,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -184,6 +202,14 @@ public class BigQueryServicesImpl implements BigQueryServices {
 
   // The initial backoff for polling the status of a BigQuery job.
   private static final Duration INITIAL_JOB_STATUS_POLL_BACKOFF = Duration.standardSeconds(1);
+
+  // Cap healthy job-status polling at 5s (0.2 QPS/job, well below BigQuery's jobs.get quota) so
+  // batch workers do not sit idle for 30-90s after an extract/load/copy job completes. Transient
+  // RPC errors still back off up to MAX_JOB_STATUS_POLL_ERROR_BACKOFF.
+  @VisibleForTesting
+  static final Duration MAX_JOB_STATUS_POLL_BACKOFF = Duration.standardSeconds(5);
+
+  private static final Duration MAX_JOB_STATUS_POLL_ERROR_BACKOFF = Duration.standardMinutes(1);
 
   private static final FluentBackoff DEFAULT_BACKOFF_FACTORY =
       FluentBackoff.DEFAULT.withMaxRetries(MAX_RPC_RETRIES).withInitialBackoff(INITIAL_RPC_BACKOFF);
@@ -512,25 +538,41 @@ public class BigQueryServicesImpl implements BigQueryServices {
 
     @Override
     public Job pollJob(JobReference jobRef, int maxAttempts) throws InterruptedException {
-      BackOff backoff =
+      BackOff pollBackoff =
           BackOffAdapter.toGcpBackOff(
               FluentBackoff.DEFAULT
                   .withMaxRetries(maxAttempts)
                   .withInitialBackoff(INITIAL_JOB_STATUS_POLL_BACKOFF)
-                  .withMaxBackoff(Duration.standardMinutes(1))
+                  .withMaxBackoff(MAX_JOB_STATUS_POLL_BACKOFF)
+                  .backoff());
+      BackOff errorBackoff =
+          BackOffAdapter.toGcpBackOff(
+              FluentBackoff.DEFAULT
+                  .withMaxRetries(maxAttempts)
+                  .withInitialBackoff(INITIAL_JOB_STATUS_POLL_BACKOFF)
+                  .withMaxBackoff(MAX_JOB_STATUS_POLL_ERROR_BACKOFF)
                   .backoff());
       // JobService#pollJob is documented to return null when maxAttempts is exhausted, but the
       // interface method is not annotated @Nullable (annotating it would ripple through every
       // caller). Suppress narrowly here rather than at the class level.
       @SuppressWarnings("nullness")
-      @NonNull Job job = pollJob(jobRef, Sleeper.DEFAULT, backoff);
+      @NonNull Job job = pollJob(jobRef, Sleeper.DEFAULT, pollBackoff, errorBackoff);
       return job;
     }
 
     @VisibleForTesting
     @Nullable Job pollJob(JobReference jobRef, Sleeper sleeper, BackOff backoff)
         throws InterruptedException {
-      do {
+      return pollJob(jobRef, sleeper, backoff, backoff);
+    }
+
+    @VisibleForTesting
+    @Nullable Job pollJob(
+        JobReference jobRef, Sleeper sleeper, BackOff pollBackoff, BackOff errorBackoff)
+        throws InterruptedException {
+      boolean sawError = false;
+      while (true) {
+        boolean failed = false;
         try {
           Job job =
               client
@@ -539,30 +581,54 @@ public class BigQueryServicesImpl implements BigQueryServices {
                   .setLocation(jobRef.getLocation())
                   .setPrettyPrint(false)
                   .execute();
+          if (sawError && errorBackoff != pollBackoff) {
+            try {
+              errorBackoff.reset();
+            } catch (IOException ignored) {
+              // Ignore reset failure; subsequent errors continue backing off.
+            }
+            sawError = false;
+          }
           if (job == null) {
             LOG.info("Still waiting for BigQuery job {} to start", jobRef);
-            continue;
+          } else {
+            JobStatus status = job.getStatus();
+            if (status == null) {
+              LOG.info("Still waiting for BigQuery job {} to enter pending state", jobRef);
+            } else if ("DONE".equals(status.getState())) {
+              LOG.info("BigQuery job {} completed in state DONE", jobRef);
+              return job;
+            } else {
+              // The job is not DONE, wait longer and retry.
+              LOG.info(
+                  "Still waiting for BigQuery job {}, currently in status {}\n{}",
+                  jobRef.getJobId(),
+                  status,
+                  formatBqStatusCommand(jobRef.getProjectId(), jobRef.getJobId()));
+            }
           }
-          JobStatus status = job.getStatus();
-          if (status == null) {
-            LOG.info("Still waiting for BigQuery job {} to enter pending state", jobRef);
-            continue;
-          }
-          if ("DONE".equals(status.getState())) {
-            LOG.info("BigQuery job {} completed in state DONE", jobRef);
-            return job;
-          }
-          // The job is not DONE, wait longer and retry.
-          LOG.info(
-              "Still waiting for BigQuery job {}, currently in status {}\n{}",
-              jobRef.getJobId(),
-              status,
-              formatBqStatusCommand(jobRef.getProjectId(), jobRef.getJobId()));
         } catch (IOException e) {
-          // ignore and retry
+          // ignore and retry using errorBackoff
           LOG.info("Ignore the error and retry polling job status.", e);
+          failed = true;
+          sawError = true;
         }
-      } while (nextBackOff(sleeper, backoff));
+        if (failed && errorBackoff != pollBackoff) {
+          // Advance pollBackoff as well so maxAttempts still bounds total poll attempts.
+          try {
+            if (pollBackoff.nextBackOffMillis() == BackOff.STOP) {
+              break;
+            }
+          } catch (IOException e) {
+            throw new RuntimeException(e);
+          }
+          if (!nextBackOff(sleeper, errorBackoff)) {
+            break;
+          }
+        } else if (!nextBackOff(sleeper, pollBackoff)) {
+          break;
+        }
+      }
       LOG.warn("Unable to poll job status: {}, aborting after reached max .", jobRef.getJobId());
       return null;
     }
@@ -677,6 +743,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
     private final PipelineOptions options;
     private final long maxRowsPerBatch;
     private final long maxRowBatchSize;
+    private final boolean enableInsertAllCoalescing;
     private final Map<String, TableSchema> tableSchemaCache = new ConcurrentHashMap<>();
     // aggregate the total time spent in exponential backoff
     private final Counter throttlingMsecs =
@@ -692,6 +759,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
       this.options = options;
       this.maxRowsPerBatch = bqOptions.getMaxStreamingRowsToBatch();
       this.maxRowBatchSize = bqOptions.getMaxStreamingBatchSize();
+      this.enableInsertAllCoalescing = false;
       this.executor = null;
     }
 
@@ -703,6 +771,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
       this.options = options;
       this.maxRowsPerBatch = maxRowsPerBatch;
       this.maxRowBatchSize = bqOptions.getMaxStreamingBatchSize();
+      this.enableInsertAllCoalescing = false;
       this.executor = null;
     }
 
@@ -712,6 +781,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
       this.options = bqOptions;
       this.maxRowsPerBatch = bqOptions.getMaxStreamingRowsToBatch();
       this.maxRowBatchSize = bqOptions.getMaxStreamingBatchSize();
+      this.enableInsertAllCoalescing = true;
       this.executor = null;
     }
 
@@ -1076,9 +1146,14 @@ public class BigQueryServicesImpl implements BigQueryServices {
       private final Bigquery client;
       private final FluentBackoff rateLimitBackoffFactory;
       private final List<TableDataInsertAllRequest.Rows> rows;
+      // Disable request-body GZIP compression for insertAll batches up to 4 MiB (well below
+      // BigQuery's 10 MiB HTTP limit) to avoid heavy Deflater CPU overhead on fast GCP networks.
+      private static final long MAX_UNCOMPRESSED_INSERT_BATCH_BYTES = 4L * 1024 * 1024;
+
       private final AtomicLong maxThrottlingMsec;
       private final Sleeper sleeper;
       private final StreamingInsertsMetrics result;
+      private final long estimatedBatchBytes;
 
       InsertBatchofRowsCallable(
           TableReference ref,
@@ -1089,7 +1164,8 @@ public class BigQueryServicesImpl implements BigQueryServices {
           List<TableDataInsertAllRequest.Rows> rows,
           AtomicLong maxThrottlingMsec,
           Sleeper sleeper,
-          StreamingInsertsMetrics result) {
+          StreamingInsertsMetrics result,
+          long estimatedBatchBytes) {
         this.ref = ref;
         this.skipInvalidRows = skipInvalidRows;
         this.ignoreUnkownValues = ignoreUnknownValues;
@@ -1099,6 +1175,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
         this.maxThrottlingMsec = maxThrottlingMsec;
         this.sleeper = sleeper;
         this.result = result;
+        this.estimatedBatchBytes = estimatedBatchBytes;
       }
 
       @Override
@@ -1113,6 +1190,15 @@ public class BigQueryServicesImpl implements BigQueryServices {
                 .tabledata()
                 .insertAll(ref.getProjectId(), ref.getDatasetId(), ref.getTableId(), content)
                 .setPrettyPrint(false);
+        byte[] directJsonPayload = null;
+        if (estimatedBatchBytes <= MAX_UNCOMPRESSED_INSERT_BATCH_BYTES) {
+          insert.setDisableGZipContent(true);
+          if (insert.getClass() == Bigquery.Tabledata.InsertAll.class) {
+            directJsonPayload =
+                TableRowJsonCoder.tryEncodeInsertAllRequest(
+                    rows, skipInvalidRows, ignoreUnkownValues);
+          }
+        }
 
         // A backoff for rate limit exceeded errors.
         BackOff backoff1 = BackOffAdapter.toGcpBackOff(rateLimitBackoffFactory.backoff());
@@ -1121,8 +1207,17 @@ public class BigQueryServicesImpl implements BigQueryServices {
           ServiceCallMetric serviceCallMetric = BigQueryUtils.writeCallMetric(ref);
           Instant start = Instant.now();
           try {
+            final TableDataInsertAllResponse insertResponse;
+            if (directJsonPayload != null) {
+              HttpRequest httpReq = insert.buildHttpRequest();
+              httpReq.setContent(new DirectByteArrayHttpContent(directJsonPayload));
+              HttpResponse httpResp = httpReq.execute();
+              insertResponse = httpResp.parseAs(TableDataInsertAllResponse.class);
+            } else {
+              insertResponse = insert.execute();
+            }
             List<TableDataInsertAllResponse.InsertErrors> response =
-                insert.execute().getInsertErrors();
+                insertResponse.getInsertErrors();
             if (response == null || response.isEmpty()) {
               serviceCallMetric.call("ok");
             } else {
@@ -1214,6 +1309,271 @@ public class BigQueryServicesImpl implements BigQueryServices {
       }
     }
 
+    private static final InsertRetryPolicy.Context STOPPED_ERROR_CONTEXT =
+        new InsertRetryPolicy.Context(
+            new InsertErrors()
+                .setErrors(Collections.singletonList(new ErrorProto().setReason("stopped"))));
+
+    private static final Cache<String, InsertAllCoalescer> INSERT_ALL_COALESCERS =
+        CacheBuilder.newBuilder()
+            .maximumSize(1024)
+            .expireAfterAccess(10, TimeUnit.MINUTES)
+            .build();
+
+    private static InsertAllCoalescer getInsertAllCoalescer(
+        TableReference ref,
+        boolean skipInvalidRows,
+        boolean ignoreUnknownValues,
+        Bigquery client,
+        long maxRowsPerBatch,
+        long maxRowBatchSize) {
+      int maxRows = (int) Math.max(1L, Math.min(maxRowsPerBatch, 500L));
+      long maxBytes = Math.max(1L, Math.min(maxRowBatchSize, 1024L * 1024L));
+      String key =
+          client.getRootUrl()
+              + "|"
+              + ref.getProjectId()
+              + ":"
+              + ref.getDatasetId()
+              + "."
+              + ref.getTableId()
+              + "|"
+              + skipInvalidRows
+              + "|"
+              + ignoreUnknownValues
+              + "|"
+              + maxRows
+              + "|"
+              + maxBytes;
+      try {
+        return INSERT_ALL_COALESCERS.get(key, () -> new InsertAllCoalescer(maxRows, maxBytes));
+      } catch (ExecutionException e) {
+        throw new RuntimeException(e);
+      }
+    }
+
+    /**
+     * Coalesces concurrent sub-batch {@code tabledata.insertAll} calls targeting the same table
+     * across bundle threads in a worker JVM, reducing per-HTTP-request overhead (headers, TLS,
+     * response parsing) while preserving exact per-caller durability and error indexing.
+     */
+    static final class InsertAllCoalescer {
+      static final long DEFAULT_LINGER_MS = 20L;
+      static final long DEFAULT_IDLE_THRESHOLD_NS = TimeUnit.MILLISECONDS.toNanos(100L);
+
+      private static final class PendingInsert {
+        final InsertBatchofRowsCallable callable;
+        final CompletableFuture<@Nullable List<InsertErrors>> future = new CompletableFuture<>();
+
+        PendingInsert(InsertBatchofRowsCallable callable) {
+          this.callable = callable;
+        }
+      }
+
+      private final int maxRows;
+      private final long maxBytes;
+      private final long lingerMs;
+      private final long idleThresholdNs;
+      private final Object lock = new Object();
+
+      private @Nullable ArrayList<PendingInsert> pending;
+      private int pendingRows;
+      private long pendingBytes;
+      private @Nullable ScheduledFuture<?> flushTimer;
+      private long lastSubmitNanos;
+
+      InsertAllCoalescer(int maxRows, long maxBytes) {
+        this(maxRows, maxBytes, DEFAULT_LINGER_MS, DEFAULT_IDLE_THRESHOLD_NS);
+      }
+
+      @VisibleForTesting
+      InsertAllCoalescer(int maxRows, long maxBytes, long lingerMs, long idleThresholdNs) {
+        this.maxRows = maxRows;
+        this.maxBytes = maxBytes;
+        this.lingerMs = lingerMs;
+        this.idleThresholdNs = idleThresholdNs;
+        this.lastSubmitNanos = System.nanoTime() - idleThresholdNs - 1L;
+      }
+
+      /**
+       * Enqueues {@code callable} for coalescing, or returns {@code null} if the caller should run
+       * it directly (idle stream or already at/above batch limits).
+       */
+      @Nullable
+      Future<List<InsertErrors>> trySubmit(InsertBatchofRowsCallable callable) {
+        int rowCount = callable.rows.size();
+        long rowBytes = callable.estimatedBatchBytes;
+        if (rowCount <= 0 || rowCount >= maxRows || rowBytes >= maxBytes) {
+          return null;
+        }
+        List<PendingInsert> firstBatch = null;
+        List<PendingInsert> secondBatch = null;
+        PendingInsert entry;
+        long now = System.nanoTime();
+        synchronized (lock) {
+          if (pending == null && now - lastSubmitNanos > idleThresholdNs) {
+            lastSubmitNanos = now;
+            return null;
+          }
+          lastSubmitNanos = now;
+          if (pending != null
+              && (pendingRows + rowCount > maxRows || pendingBytes + rowBytes > maxBytes)) {
+            firstBatch = takePendingLocked();
+          }
+          entry = new PendingInsert(callable);
+          if (pending == null) {
+            pending = new ArrayList<>();
+          }
+          pending.add(entry);
+          pendingRows += rowCount;
+          pendingBytes += rowBytes;
+          if (pendingRows >= maxRows || pendingBytes >= maxBytes) {
+            secondBatch = takePendingLocked();
+          } else if (flushTimer == null) {
+            flushTimer =
+                DefaultStreamAppendCoalescer.COALESCE_SCHEDULER.schedule(
+                    this::onTimer, lingerMs, TimeUnit.MILLISECONDS);
+          }
+        }
+        if (firstBatch != null) {
+          final List<PendingInsert> toFlush = firstBatch;
+          DefaultStreamAppendCoalescer.COALESCE_DISPATCH_EXECUTOR.execute(
+              () -> dispatchBatch(toFlush));
+        }
+        if (secondBatch != null) {
+          // Run inline on the caller thread that filled the batch (avoids an extra thread hop).
+          dispatchBatch(secondBatch);
+        }
+        return entry.future;
+      }
+
+      private @Nullable List<PendingInsert> takePendingLocked() {
+        ArrayList<PendingInsert> batch = this.pending;
+        if (batch == null) {
+          return null;
+        }
+        this.pending = null;
+        this.pendingRows = 0;
+        this.pendingBytes = 0L;
+        ScheduledFuture<?> timer = this.flushTimer;
+        if (timer != null) {
+          this.flushTimer = null;
+          timer.cancel(false);
+        }
+        return batch;
+      }
+
+      private void onTimer() {
+        List<PendingInsert> batch;
+        synchronized (lock) {
+          this.flushTimer = null;
+          batch = takePendingLocked();
+        }
+        if (batch != null) {
+          DefaultStreamAppendCoalescer.COALESCE_DISPATCH_EXECUTOR.execute(
+              () -> dispatchBatch(batch));
+        }
+      }
+
+      private static void dispatchBatch(List<PendingInsert> batch) {
+        int n = batch.size();
+        if (n == 1) {
+          PendingInsert single = batch.get(0);
+          try {
+            single.future.complete(single.callable.call());
+          } catch (Throwable t) {
+            single.future.completeExceptionally(t);
+          }
+          return;
+        }
+        int totalRows = 0;
+        long totalBytes = 0L;
+        int[] starts = new int[n];
+        for (int i = 0; i < n; i++) {
+          InsertBatchofRowsCallable c = batch.get(i).callable;
+          starts[i] = totalRows;
+          totalRows += c.rows.size();
+          totalBytes += c.estimatedBatchBytes;
+        }
+        List<TableDataInsertAllRequest.Rows> combined = new ArrayList<>(totalRows);
+        for (int i = 0; i < n; i++) {
+          combined.addAll(batch.get(i).callable.rows);
+        }
+        InsertBatchofRowsCallable first = batch.get(0).callable;
+        AtomicLong sharedThrottle = new AtomicLong();
+        InsertBatchofRowsCallable merged =
+            new InsertBatchofRowsCallable(
+                first.ref,
+                first.skipInvalidRows,
+                first.ignoreUnkownValues,
+                first.client,
+                first.rateLimitBackoffFactory,
+                combined,
+                sharedThrottle,
+                first.sleeper,
+                first.result,
+                totalBytes);
+        List<InsertErrors> errors;
+        try {
+          errors = merged.call();
+        } catch (Throwable t) {
+          for (int i = 0; i < n; i++) {
+            batch.get(i).future.completeExceptionally(t);
+          }
+          return;
+        }
+        long throttle = sharedThrottle.get();
+        if (throttle > 0L) {
+          for (int i = 0; i < n; i++) {
+            batch
+                .get(i)
+                .callable
+                .maxThrottlingMsec
+                .getAndUpdate(cur -> Math.max(cur, throttle));
+          }
+        }
+        if (errors == null || errors.isEmpty()) {
+          for (int i = 0; i < n; i++) {
+            batch.get(i).future.complete(null);
+          }
+          return;
+        }
+        List<@Nullable List<InsertErrors>> perCaller =
+            new ArrayList<>(Collections.nCopies(n, null));
+        for (InsertErrors err : errors) {
+          Long idxObj = err.getIndex();
+          if (idxObj == null) {
+            for (int i = 0; i < n; i++) {
+              List<InsertErrors> list = perCaller.get(i);
+              if (list == null) {
+                list = new ArrayList<>();
+                perCaller.set(i, list);
+              }
+              list.add(err);
+            }
+            continue;
+          }
+          int idx = idxObj.intValue();
+          int owner = 0;
+          while (owner + 1 < n && starts[owner + 1] <= idx) {
+            owner++;
+          }
+          List<InsertErrors> list = perCaller.get(owner);
+          if (list == null) {
+            list = new ArrayList<>();
+            perCaller.set(owner, list);
+          }
+          list.add(
+              new InsertErrors()
+                  .setIndex((long) (idx - starts[owner]))
+                  .setErrors(err.getErrors()));
+        }
+        for (int i = 0; i < n; i++) {
+          batch.get(i).future.complete(perCaller.get(i));
+        }
+      }
+    }
+
     @VisibleForTesting
     <T> long insertAll(
         TableReference ref,
@@ -1228,7 +1588,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
         boolean skipInvalidRows,
         boolean ignoreUnknownValues,
         boolean ignoreInsertIds,
-        List<ValueInSingleWindow<TableRow>> successfulRows)
+        @Nullable List<ValueInSingleWindow<TableRow>> successfulRows)
         throws IOException, InterruptedException {
       checkArgumentNotNull(ref, "ref");
       BoundedExecutorService executor = this.executor;
@@ -1275,11 +1635,13 @@ public class BigQueryServicesImpl implements BigQueryServices {
         int rowIndex = 0;
         while (rowIndex < rowsToPublish.size()) {
           TableRow row = rowsToPublish.get(rowIndex).getValue();
-          long nextRowSize = 0L;
-          try {
-            nextRowSize = TableRowJsonCoder.of().getEncodedElementByteSize(row);
-          } catch (Exception ex) {
-            throw new RuntimeException("Failed to convert the row to JSON", ex);
+          long nextRowSize = estimateTableRowJsonBytes(row);
+          if (nextRowSize < 0 || nextRowSize >= MAX_BQ_ROW_PAYLOAD_BYTES / 4) {
+            try {
+              nextRowSize = TableRowJsonCoder.of().getEncodedElementByteSize(row);
+            } catch (Exception ex) {
+              throw new RuntimeException("Failed to convert the row to JSON", ex);
+            }
           }
 
           // The following scenario must be *extremely* rare.
@@ -1362,7 +1724,8 @@ public class BigQueryServicesImpl implements BigQueryServices {
                         rows,
                         maxThrottlingMsec,
                         sleeper,
-                        streamingInsertsResults)));
+                        streamingInsertsResults,
+                        dataSize)));
             strideIndices.add(strideIndex);
             retTotalDataSize += dataSize;
             strideIndex = rowIndex;
@@ -1382,18 +1745,46 @@ public class BigQueryServicesImpl implements BigQueryServices {
         }
 
         if (rows.size() > 0) {
-          futures.add(
-              executor.submit(
-                  new InsertBatchofRowsCallable(
-                      ref,
-                      skipInvalidRows,
-                      ignoreUnknownValues,
-                      client,
-                      rateLimitBackoffFactory,
-                      rows,
-                      maxThrottlingMsec,
-                      sleeper,
-                      streamingInsertsResults)));
+          InsertBatchofRowsCallable callable =
+              new InsertBatchofRowsCallable(
+                  ref,
+                  skipInvalidRows,
+                  ignoreUnknownValues,
+                  client,
+                  rateLimitBackoffFactory,
+                  rows,
+                  maxThrottlingMsec,
+                  sleeper,
+                  streamingInsertsResults,
+                  dataSize);
+          Future<List<TableDataInsertAllResponse.InsertErrors>> future = null;
+          if (enableInsertAllCoalescing
+              && allErrors.isEmpty()
+              && sleeper == Sleeper.DEFAULT
+              && client.getClass() == Bigquery.class
+              && (skipInvalidRows || retryPolicy.shouldRetry(STOPPED_ERROR_CONTEXT))) {
+            future =
+                getInsertAllCoalescer(
+                        ref,
+                        skipInvalidRows,
+                        ignoreUnknownValues,
+                        client,
+                        maxRowsPerBatch,
+                        maxRowBatchSize)
+                    .trySubmit(callable);
+          }
+          if (future == null) {
+            if (futures.isEmpty()) {
+              try {
+                future = Futures.immediateFuture(callable.call());
+              } catch (Exception e) {
+                future = Futures.immediateFailedFuture(e);
+              }
+            } else {
+              future = executor.submit(callable);
+            }
+          }
+          futures.add(future);
           strideIndices.add(strideIndex);
           retTotalDataSize += dataSize;
           rows = new ArrayList<>();
@@ -1540,7 +1931,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
         boolean skipInvalidRows,
         boolean ignoreUnknownValues,
         boolean ignoreInsertIds,
-        List<ValueInSingleWindow<TableRow>> successfulRows)
+        @Nullable List<ValueInSingleWindow<TableRow>> successfulRows)
         throws IOException, InterruptedException {
       return insertAll(
           ref,
@@ -1646,7 +2037,11 @@ public class BigQueryServicesImpl implements BigQueryServices {
 
     @Override
     public void close() throws Exception {
-      // Nothing to close
+      BoundedExecutorService exec = this.executor;
+      if (exec != null) {
+        exec.close();
+        this.executor = null;
+      }
     }
   }
 
@@ -1760,9 +2155,20 @@ public class BigQueryServicesImpl implements BigQueryServices {
               .setTraceId(traceId)
               .setDefaultMissingValueInterpretation(missingValueInterpretation)
               .build();
+      final @Nullable DefaultStreamAppendCoalescer coalescer =
+          streamName.endsWith("/streams/_default")
+              ? new DefaultStreamAppendCoalescer(rows -> streamWriter.append(rows, -1))
+              : null;
       return new StreamAppendClient() {
         private int pins = 0;
         private volatile boolean closed = false;
+
+        private void closeUnderlying() {
+          if (coalescer != null) {
+            coalescer.flushAndClose();
+          }
+          streamWriter.close();
+        }
 
         @Override
         public void close() throws Exception {
@@ -1773,7 +2179,7 @@ public class BigQueryServicesImpl implements BigQueryServices {
             closeWriter = (pins == 0);
           }
           if (closeWriter) {
-            streamWriter.close();
+            closeUnderlying();
           }
         }
 
@@ -1794,13 +2200,28 @@ public class BigQueryServicesImpl implements BigQueryServices {
             closeWriter = (pins == 0) && closed;
           }
           if (closeWriter) {
-            streamWriter.close();
+            closeUnderlying();
+          }
+        }
+
+        @Override
+        public boolean tryUnpinNonBlocking() {
+          synchronized (this) {
+            Preconditions.checkState(pins > 0, "Tried to unpin when pins==0");
+            if (pins == 1 && closed) {
+              return false;
+            }
+            --pins;
+            return true;
           }
         }
 
         @Override
         public ApiFuture<AppendRowsResponse> appendRows(long offset, ProtoRows rows)
             throws Exception {
+          if (coalescer != null && offset < 0) {
+            return coalescer.append(rows);
+          }
           return streamWriter.append(rows, offset);
         }
 
@@ -1849,6 +2270,276 @@ public class BigQueryServicesImpl implements BigQueryServices {
       this.newWriteClient.shutdownNow();
       this.newWriteClient.awaitTermination(60, TimeUnit.SECONDS);
       this.newWriteClient.close();
+    }
+  }
+
+  /**
+   * Coalesces concurrent small offset-less ({@code _default} stream, {@code AT_LEAST_ONCE}) {@link
+   * ProtoRows} appends across bundles into larger {@code AppendRows} RPCs (zero-copy {@code
+   * ByteString} reference merge). Bypasses coalescing immediately when the stream is idle or when a
+   * single append already meets {@link #DEFAULT_MAX_ROWS} / {@link #DEFAULT_MAX_BYTES}.
+   *
+   * <p>On {@link Exceptions.AppendSerializationError}, row indices are remapped back to each
+   * contributing caller's local {@code [0, rowCount)} range; callers without failed rows receive an
+   * empty-map {@link Exceptions.AppendSerializationError} so {@code RetryManager} retries them
+   * cleanly without sending healthy rows to the dead-letter collection.
+   */
+  @VisibleForTesting
+  static final class DefaultStreamAppendCoalescer {
+    static final int DEFAULT_MAX_ROWS = 500;
+    static final int DEFAULT_MAX_BYTES = 512 * 1024;
+    static final long DEFAULT_LINGER_MS = 15L;
+    static final long DEFAULT_IDLE_THRESHOLD_NS = TimeUnit.MILLISECONDS.toNanos(50L);
+
+    static final ScheduledThreadPoolExecutor COALESCE_SCHEDULER = createScheduler();
+    static final ExecutorService COALESCE_DISPATCH_EXECUTOR =
+        Executors.newCachedThreadPool(
+            new ThreadFactoryBuilder()
+                .setNameFormat("beam-bq-alo-coalesce-dispatch-%d")
+                .setDaemon(true)
+                .build());
+
+    private static ScheduledThreadPoolExecutor createScheduler() {
+      ScheduledThreadPoolExecutor exec =
+          new ScheduledThreadPoolExecutor(
+              1,
+              new ThreadFactoryBuilder()
+                  .setNameFormat("beam-bq-alo-coalesce-timer-%d")
+                  .setDaemon(true)
+                  .build());
+      exec.setRemoveOnCancelPolicy(true);
+      return exec;
+    }
+
+    @FunctionalInterface
+    interface AppendFn {
+      ApiFuture<AppendRowsResponse> append(ProtoRows rows) throws Exception;
+    }
+
+    private static final class PendingAppend {
+      final ProtoRows rows;
+      final int rowCount;
+      final SettableApiFuture<AppendRowsResponse> future = SettableApiFuture.create();
+
+      PendingAppend(ProtoRows rows, int rowCount) {
+        this.rows = rows;
+        this.rowCount = rowCount;
+      }
+    }
+
+    private final AppendFn appendFn;
+    private final int maxRows;
+    private final int maxBytes;
+    private final long lingerMs;
+    private final long idleThresholdNs;
+    private final Object lock = new Object();
+
+    private @Nullable ArrayList<PendingAppend> pending;
+    private int pendingRows;
+    private int pendingBytes;
+    private @Nullable ScheduledFuture<?> flushTimer;
+    private long lastAppendNanos;
+    private boolean closed;
+
+    DefaultStreamAppendCoalescer(AppendFn appendFn) {
+      this(
+          appendFn,
+          DEFAULT_MAX_ROWS,
+          DEFAULT_MAX_BYTES,
+          DEFAULT_LINGER_MS,
+          DEFAULT_IDLE_THRESHOLD_NS);
+    }
+
+    DefaultStreamAppendCoalescer(
+        AppendFn appendFn, int maxRows, int maxBytes, long lingerMs, long idleThresholdNs) {
+      this.appendFn = appendFn;
+      this.maxRows = maxRows;
+      this.maxBytes = maxBytes;
+      this.lingerMs = lingerMs;
+      this.idleThresholdNs = idleThresholdNs;
+      this.lastAppendNanos = System.nanoTime() - idleThresholdNs - 1L;
+    }
+
+    ApiFuture<AppendRowsResponse> append(ProtoRows rows) throws Exception {
+      int rowCount = rows.getSerializedRowsCount();
+      if (rowCount <= 0 || rowCount >= maxRows) {
+        return appendFn.append(rows);
+      }
+      int rowBytes = rows.getSerializedSize();
+      if (rowBytes >= maxBytes) {
+        return appendFn.append(rows);
+      }
+
+      List<PendingAppend> firstBatch = null;
+      List<PendingAppend> secondBatch = null;
+      PendingAppend entry;
+      long now = System.nanoTime();
+      synchronized (lock) {
+        if (closed) {
+          entry = null;
+        } else if (pending == null && now - lastAppendNanos > idleThresholdNs) {
+          // Idle stream: send immediately with zero added latency, marking stream active.
+          lastAppendNanos = now;
+          entry = null;
+        } else {
+          lastAppendNanos = now;
+          if (pending != null
+              && (pendingRows + rowCount > maxRows || pendingBytes + rowBytes > maxBytes)) {
+            firstBatch = takePendingLocked();
+          }
+          entry = new PendingAppend(rows, rowCount);
+          if (pending == null) {
+            pending = new ArrayList<>();
+          }
+          pending.add(entry);
+          pendingRows += rowCount;
+          pendingBytes += rowBytes;
+          if (pendingRows >= maxRows || pendingBytes >= maxBytes) {
+            secondBatch = takePendingLocked();
+          } else if (flushTimer == null) {
+            flushTimer =
+                COALESCE_SCHEDULER.schedule(this::onTimer, lingerMs, TimeUnit.MILLISECONDS);
+          }
+        }
+      }
+
+      if (entry == null) {
+        return appendFn.append(rows);
+      }
+      if (firstBatch != null) {
+        dispatchBatch(firstBatch);
+      }
+      if (secondBatch != null) {
+        dispatchBatch(secondBatch);
+      }
+      return entry.future;
+    }
+
+    private @Nullable List<PendingAppend> takePendingLocked() {
+      ArrayList<PendingAppend> batch = this.pending;
+      if (batch == null) {
+        return null;
+      }
+      this.pending = null;
+      this.pendingRows = 0;
+      this.pendingBytes = 0;
+      ScheduledFuture<?> timer = this.flushTimer;
+      if (timer != null) {
+        this.flushTimer = null;
+        timer.cancel(false);
+      }
+      return batch;
+    }
+
+    private void onTimer() {
+      List<PendingAppend> batch;
+      synchronized (lock) {
+        this.flushTimer = null;
+        batch = takePendingLocked();
+      }
+      if (batch != null) {
+        // Dispatch off the single timer thread so StreamWriter flow-control cannot stall timers.
+        COALESCE_DISPATCH_EXECUTOR.execute(() -> dispatchBatch(batch));
+      }
+    }
+
+    void flushAndClose() {
+      List<PendingAppend> batch;
+      synchronized (lock) {
+        this.closed = true;
+        batch = takePendingLocked();
+      }
+      if (batch != null) {
+        dispatchBatch(batch);
+      }
+    }
+
+    private void dispatchBatch(List<PendingAppend> batch) {
+      if (batch.size() == 1) {
+        PendingAppend only = batch.get(0);
+        try {
+          ApiFuture<AppendRowsResponse> f = appendFn.append(only.rows);
+          ApiFutures.addCallback(
+              f,
+              new ApiFutureCallback<AppendRowsResponse>() {
+                @Override
+                public void onSuccess(AppendRowsResponse result) {
+                  only.future.set(result);
+                }
+
+                @Override
+                public void onFailure(Throwable t) {
+                  only.future.setException(t);
+                }
+              },
+              MoreExecutors.directExecutor());
+        } catch (Throwable t) {
+          only.future.setException(t);
+        }
+        return;
+      }
+
+      ProtoRows.Builder merged = ProtoRows.newBuilder();
+      for (PendingAppend e : batch) {
+        merged.addAllSerializedRows(e.rows.getSerializedRowsList());
+      }
+      final ApiFuture<AppendRowsResponse> f;
+      try {
+        f = appendFn.append(merged.build());
+      } catch (Throwable t) {
+        for (PendingAppend e : batch) {
+          e.future.setException(t);
+        }
+        return;
+      }
+      ApiFutures.addCallback(
+          f,
+          new ApiFutureCallback<AppendRowsResponse>() {
+            @Override
+            public void onSuccess(AppendRowsResponse result) {
+              for (PendingAppend e : batch) {
+                e.future.set(result);
+              }
+            }
+
+            @Override
+            public void onFailure(Throwable t) {
+              if (t instanceof Exceptions.AppendSerializationError) {
+                completeSerializationError(batch, (Exceptions.AppendSerializationError) t);
+              } else {
+                for (PendingAppend e : batch) {
+                  e.future.setException(t);
+                }
+              }
+            }
+          },
+          MoreExecutors.directExecutor());
+    }
+
+    private static void completeSerializationError(
+        List<PendingAppend> batch, Exceptions.AppendSerializationError err) {
+      Map<Integer, String> allErrors = err.getRowIndexToErrorMessage();
+      int code = err.getStatus().getCode().value();
+      String msg = err.getMessage() != null ? err.getMessage() : "";
+      String stream = err.getStreamName() != null ? err.getStreamName() : "";
+      int offset = 0;
+      for (PendingAppend e : batch) {
+        int end = offset + e.rowCount;
+        Map<Integer, String> local = Collections.emptyMap();
+        if (allErrors != null && !allErrors.isEmpty()) {
+          for (Map.Entry<Integer, String> kv : allErrors.entrySet()) {
+            int idx = kv.getKey();
+            if (idx >= offset && idx < end) {
+              if (local.isEmpty()) {
+                local = new HashMap<>();
+              }
+              local.put(idx - offset, kv.getValue());
+            }
+          }
+        }
+        e.future.setException(new Exceptions.AppendSerializationError(code, msg, stream, local));
+        offset = end;
+      }
     }
   }
 
@@ -1903,6 +2594,319 @@ public class BigQueryServicesImpl implements BigQueryServices {
     }
   }
 
+  /**
+   * {@link HttpContent} backed by a {@code byte[]} that writes the entire buffer in a single {@link
+   * OutputStream#write(byte[], int, int)} call instead of {@code ByteArrayContent}'s 4 KiB {@code
+   * ByteStreams.copy} loop, allowing Apache HTTP's {@code SessionOutputBufferImpl} and JSSE {@code
+   * SSLSocketImpl} to emit full 16 KiB TLS records with fewer {@code write0} syscalls.
+   */
+  private static final class DirectByteArrayHttpContent implements HttpContent {
+    private static final String JSON_UTF8 = "application/json; charset=UTF-8";
+    private final byte[] bytes;
+
+    DirectByteArrayHttpContent(byte[] bytes) {
+      this.bytes = bytes;
+    }
+
+    @Override
+    public long getLength() {
+      return bytes.length;
+    }
+
+    @Override
+    public String getType() {
+      return JSON_UTF8;
+    }
+
+    @Override
+    public boolean retrySupported() {
+      return true;
+    }
+
+    @Override
+    public void writeTo(OutputStream out) throws IOException {
+      out.write(bytes, 0, bytes.length);
+      out.flush();
+    }
+  }
+
+  private static long estimateTableRowJsonBytes(TableRow row) {
+    byte[] raw = TableRowJsonCoder.rawJsonBytes(row);
+    if (raw != null) {
+      return raw.length;
+    }
+    if (row.getF() != null) {
+      return -1L;
+    }
+    return estimateMapJsonBytes(row.getUnknownKeys());
+  }
+
+  private static long estimateMapJsonBytes(Map<?, ?> map) {
+    long size = 2L; // "{}"
+    if (map instanceof ArrayMap) {
+      ArrayMap<?, ?> am = (ArrayMap<?, ?>) map;
+      for (int i = 0, sz = am.size(); i < sz; i++) {
+        Object k = am.getKey(i);
+        if (!(k instanceof String)) {
+          return -1L;
+        }
+        if (i > 0) {
+          size += 1L;
+        }
+        size += ((String) k).length() + 3L; // "\"key\":"
+        long vSize = estimateJsonValueBytes(am.getValue(i));
+        if (vSize < 0) {
+          return -1L;
+        }
+        size += vSize;
+        if (size >= MAX_BQ_ROW_PAYLOAD_BYTES / 4) {
+          return size;
+        }
+      }
+      return size;
+    }
+    boolean first = true;
+    for (Map.Entry<?, ?> e : map.entrySet()) {
+      Object k = e.getKey();
+      if (!(k instanceof String)) {
+        return -1L;
+      }
+      if (!first) {
+        size += 1L;
+      }
+      first = false;
+      size += ((String) k).length() + 3L; // "\"key\":"
+      long vSize = estimateJsonValueBytes(e.getValue());
+      if (vSize < 0) {
+        return -1L;
+      }
+      size += vSize;
+      if (size >= MAX_BQ_ROW_PAYLOAD_BYTES / 4) {
+        return size;
+      }
+    }
+    return size;
+  }
+
+  private static long estimateJsonValueBytes(@Nullable Object v) {
+    if (v == null) {
+      return 4L;
+    }
+    if (v instanceof String) {
+      return ((String) v).length() + 2L;
+    }
+    if (v instanceof Integer) {
+      return 11L;
+    }
+    if (v instanceof Long) {
+      return 20L;
+    }
+    if (v instanceof Double || v instanceof Float) {
+      return 16L;
+    }
+    if (v instanceof Boolean) {
+      return 5L;
+    }
+    if (v instanceof TableRow) {
+      return estimateTableRowJsonBytes((TableRow) v);
+    }
+    if (v instanceof Map) {
+      return estimateMapJsonBytes((Map<?, ?>) v);
+    }
+    if (v instanceof List) {
+      List<?> list = (List<?>) v;
+      long size = 2L;
+      for (int i = 0; i < list.size(); i++) {
+        if (i > 0) {
+          size += 1L;
+        }
+        long elem = estimateJsonValueBytes(list.get(i));
+        if (elem < 0) {
+          return -1L;
+        }
+        size += elem;
+        if (size >= MAX_BQ_ROW_PAYLOAD_BYTES / 4) {
+          return size;
+        }
+      }
+      return size;
+    }
+    if (v instanceof java.math.BigDecimal || v instanceof java.math.BigInteger) {
+      return v.toString().length();
+    }
+    return -1L;
+  }
+
+  /**
+   * Google HTTP Client {@link com.google.api.client.json.JsonFactory} backed by Jackson's direct
+   * UTF-8 {@link com.fasterxml.jackson.core.JsonGenerator} for request serialization (eliminating
+   * Gson's unbuffered {@code OutputStreamWriter}/{@code StreamEncoder} overhead on streaming
+   * inserts), while delegating response parsing to {@link Transport#getJsonFactory()}.
+   */
+  private static final class FastJacksonJsonFactory extends com.google.api.client.json.JsonFactory {
+    static final FastJacksonJsonFactory INSTANCE = new FastJacksonJsonFactory();
+    private static final com.fasterxml.jackson.core.JsonFactory JACKSON =
+        new com.fasterxml.jackson.core.JsonFactory()
+            .disable(com.fasterxml.jackson.core.JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+
+    @Override
+    public com.google.api.client.json.JsonParser createJsonParser(java.io.InputStream in)
+        throws IOException {
+      return Transport.getJsonFactory().createJsonParser(in);
+    }
+
+    @Override
+    public com.google.api.client.json.JsonParser createJsonParser(
+        java.io.InputStream in, java.nio.charset.Charset charset) throws IOException {
+      return Transport.getJsonFactory().createJsonParser(in, charset);
+    }
+
+    @Override
+    public com.google.api.client.json.JsonParser createJsonParser(String value) throws IOException {
+      return Transport.getJsonFactory().createJsonParser(value);
+    }
+
+    @Override
+    public com.google.api.client.json.JsonParser createJsonParser(java.io.Reader reader)
+        throws IOException {
+      return Transport.getJsonFactory().createJsonParser(reader);
+    }
+
+    @Override
+    public com.google.api.client.json.JsonGenerator createJsonGenerator(
+        java.io.OutputStream out, java.nio.charset.Charset enc) throws IOException {
+      if (java.nio.charset.StandardCharsets.UTF_8.equals(enc)) {
+        return new FastJacksonJsonGenerator(this, JACKSON.createGenerator(out, JsonEncoding.UTF8));
+      }
+      return Transport.getJsonFactory().createJsonGenerator(out, enc);
+    }
+
+    @Override
+    public com.google.api.client.json.JsonGenerator createJsonGenerator(java.io.Writer writer)
+        throws IOException {
+      return new FastJacksonJsonGenerator(this, JACKSON.createGenerator(writer));
+    }
+  }
+
+  private static final class FastJacksonJsonGenerator
+      extends com.google.api.client.json.JsonGenerator {
+    private final FastJacksonJsonFactory factory;
+    private final com.fasterxml.jackson.core.JsonGenerator gen;
+
+    FastJacksonJsonGenerator(
+        FastJacksonJsonFactory factory, com.fasterxml.jackson.core.JsonGenerator gen) {
+      this.factory = factory;
+      this.gen = gen;
+    }
+
+    @Override
+    public com.google.api.client.json.JsonFactory getFactory() {
+      return factory;
+    }
+
+    @Override
+    public void flush() throws IOException {
+      gen.flush();
+    }
+
+    @Override
+    public void close() throws IOException {
+      gen.close();
+    }
+
+    @Override
+    public void writeStartArray() throws IOException {
+      gen.writeStartArray();
+    }
+
+    @Override
+    public void writeEndArray() throws IOException {
+      gen.writeEndArray();
+    }
+
+    @Override
+    public void writeStartObject() throws IOException {
+      gen.writeStartObject();
+    }
+
+    @Override
+    public void writeEndObject() throws IOException {
+      gen.writeEndObject();
+    }
+
+    @Override
+    public void writeFieldName(String name) throws IOException {
+      gen.writeFieldName(name);
+    }
+
+    @Override
+    public void writeNull() throws IOException {
+      gen.writeNull();
+    }
+
+    @Override
+    public void writeString(String value) throws IOException {
+      gen.writeString(value);
+    }
+
+    @Override
+    public void writeBoolean(boolean state) throws IOException {
+      gen.writeBoolean(state);
+    }
+
+    @Override
+    public void writeNumber(int v) throws IOException {
+      gen.writeNumber(v);
+    }
+
+    @Override
+    public void writeNumber(long v) throws IOException {
+      gen.writeNumber(v);
+    }
+
+    @Override
+    public void writeNumber(java.math.BigInteger v) throws IOException {
+      gen.writeNumber(v);
+    }
+
+    @Override
+    public void writeNumber(float v) throws IOException {
+      gen.writeNumber(v);
+    }
+
+    @Override
+    public void writeNumber(double v) throws IOException {
+      gen.writeNumber(v);
+    }
+
+    @Override
+    public void writeNumber(java.math.BigDecimal v) throws IOException {
+      gen.writeNumber(v);
+    }
+
+    @Override
+    public void writeNumber(String encodedValue) throws IOException {
+      gen.writeNumber(encodedValue);
+    }
+
+    @Override
+    public void enablePrettyPrint() throws IOException {
+      gen.useDefaultPrettyPrinter();
+    }
+  }
+
+  private static class BigQueryHttpTransportHolder {
+    // Pooled ApacheHttpTransport avoids JDK HttpURLConnection's default 5-connection keep-alive
+    // cap (which caused TLS handshake churn under parallel insertAll) and avoids NetHttpRequest
+    // spawning a new single-thread executor per request when writeTimeout > 0.
+    private static final HttpTransport INSTANCE =
+        new ApacheHttpTransport(
+            ApacheHttpTransport.newDefaultHttpClientBuilder()
+                .setMaxConnTotal(200)
+                .setMaxConnPerRoute(64)
+                .build());
+  }
+
   /** Returns a BigQuery client builder using the specified {@link BigQueryOptions}. */
   @VisibleForTesting
   static Bigquery.Builder newBigQueryClient(BigQueryOptions options) {
@@ -1939,7 +2943,10 @@ public class BigQueryServicesImpl implements BigQueryServices {
         new ChainingHttpRequestInitializer(
             Iterables.toArray(initBuilder.build(), HttpRequestInitializer.class));
     Bigquery.Builder builder =
-        new Bigquery.Builder(Transport.getTransport(), Transport.getJsonFactory(), chainInitializer)
+        new Bigquery.Builder(
+                BigQueryHttpTransportHolder.INSTANCE,
+                FastJacksonJsonFactory.INSTANCE,
+                chainInitializer)
             .setApplicationName(options.getAppName())
             .setGoogleClientRequestInitializer(options.getGoogleApiTrace());
 
@@ -2242,6 +3249,10 @@ public class BigQueryServicesImpl implements BigQueryServices {
             return listenableFuture;
           },
           taskSubmitExecutor);
+    }
+
+    public void close() {
+      taskSubmitExecutor.shutdownNow();
     }
   }
 }

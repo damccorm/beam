@@ -1239,4 +1239,120 @@ public class BigQueryAvroUtilsTest {
     String output = BigQueryAvroUtils.toGenericAvroSchema(schema, false).toString();
     assertThat(output.length(), greaterThan(0));
   }
+
+  @Test
+  public void testAvroToTableRowDatumReaderParity() throws Exception {
+    Schema nestedSchema =
+        SchemaBuilder.record("nested")
+            .fields()
+            .name("k")
+            .type()
+            .stringType()
+            .noDefault()
+            .name("v")
+            .type()
+            .nullable()
+            .longType()
+            .noDefault()
+            .endRecord();
+    Schema tsSchema = LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG));
+    Schema dateSchema = LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT));
+    Schema decSchema =
+        LogicalTypes.decimal(38, 9).addToSchema(Schema.create(Schema.Type.BYTES));
+    Schema schema =
+        SchemaBuilder.record("root")
+            .fields()
+            .name("id")
+            .type()
+            .stringType()
+            .noDefault()
+            .name("utf8_str")
+            .type()
+            .nullable()
+            .stringType()
+            .noDefault()
+            .name("null_str")
+            .type()
+            .nullable()
+            .stringType()
+            .noDefault()
+            .name("count")
+            .type()
+            .longType()
+            .noDefault()
+            .name("score")
+            .type()
+            .doubleType()
+            .noDefault()
+            .name("flt")
+            .type()
+            .floatType()
+            .noDefault()
+            .name("flag")
+            .type()
+            .booleanType()
+            .noDefault()
+            .name("ts")
+            .type(SchemaBuilder.unionOf().nullType().and().type(tsSchema).endUnion())
+            .noDefault()
+            .name("dt")
+            .type(dateSchema)
+            .noDefault()
+            .name("raw_bytes")
+            .type()
+            .bytesType()
+            .noDefault()
+            .name("dec")
+            .type(decSchema)
+            .noDefault()
+            .name("tags")
+            .type()
+            .array()
+            .items()
+            .stringType()
+            .noDefault()
+            .name("nested_rec")
+            .type(SchemaBuilder.unionOf().nullType().and().type(nestedSchema).endUnion())
+            .noDefault()
+            .endRecord();
+
+    GenericRecord nested =
+        new GenericRecordBuilder(nestedSchema).set("k", "alpha").set("v", 99L).build();
+    ByteBuffer decBuf =
+        new Conversions.DecimalConversion()
+            .toBytes(new BigDecimal("12345.678900000"), decSchema, decSchema.getLogicalType());
+    GenericRecord record =
+        new GenericRecordBuilder(schema)
+            .set("id", new Utf8("evt_000000000001_ascii_fast_path"))
+            .set("utf8_str", new Utf8("hello_\u00e9_\u65e5\u672c\u8a9e_\uD83D\uDE80"))
+            .set("null_str", null)
+            .set("count", 9876543210L)
+            .set("score", 3.14159)
+            .set("flt", 0.1f)
+            .set("flag", true)
+            .set("ts", 1700000000123456L)
+            .set("dt", 19700)
+            .set("raw_bytes", ByteBuffer.wrap("binary-payload-bytes".getBytes(StandardCharsets.UTF_8)))
+            .set("dec", decBuf)
+            .set("tags", Lists.newArrayList(new Utf8("t1"), new Utf8("t2")))
+            .set("nested_rec", nested)
+            .build();
+
+    TableRow expected = BigQueryAvroUtils.convertGenericRecordToTableRow(record);
+
+    java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+    org.apache.avro.io.BinaryEncoder enc =
+        org.apache.avro.io.EncoderFactory.get().binaryEncoder(baos, null);
+    new org.apache.avro.generic.GenericDatumWriter<GenericRecord>(schema).write(record, enc);
+    enc.flush();
+
+    org.apache.avro.io.BinaryDecoder dec =
+        org.apache.avro.io.DecoderFactory.get().binaryDecoder(baos.toByteArray(), null);
+    BigQueryAvroUtils.AvroToTableRowDatumReader directReader =
+        new BigQueryAvroUtils.AvroToTableRowDatumReader(schema);
+    TableRow actual = directReader.read(null, dec);
+
+    assertEquals(expected, actual);
+    assertEquals(expected.clone(), actual.clone());
+  }
 }

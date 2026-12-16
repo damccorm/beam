@@ -214,7 +214,7 @@ public interface BigQueryServices extends Serializable {
         boolean skipInvalidRows,
         boolean ignoreUnknownValues,
         boolean ignoreInsertIds,
-        List<ValueInSingleWindow<TableRow>> successfulRows)
+        @Nullable List<ValueInSingleWindow<TableRow>> successfulRows)
         throws IOException, InterruptedException;
 
     /** Patch BigQuery {@link Table} description. */
@@ -285,6 +285,16 @@ public interface BigQueryServices extends Serializable {
      * Unpin this object. If the object has been closed, this will release any underlying resources.
      */
     void unpin();
+
+    /**
+     * Attempts to unpin this object inline without blocking. Returns {@code true} if the pin count
+     * was decremented without needing to close underlying resources; returns {@code false} (leaving
+     * the pin count unchanged) if unpinning would trigger a potentially blocking close and should
+     * be dispatched asynchronously via {@link #unpin()}.
+     */
+    default boolean tryUnpinNonBlocking() {
+      return false;
+    }
   }
 
   /**

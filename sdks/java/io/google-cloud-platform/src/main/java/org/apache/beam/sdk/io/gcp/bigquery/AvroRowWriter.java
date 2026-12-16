@@ -18,14 +18,20 @@
 package org.apache.beam.sdk.io.gcp.bigquery;
 
 import java.io.IOException;
+import java.util.Collections;
 import org.apache.avro.Schema;
+import org.apache.avro.file.CodecFactory;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.io.DatumWriter;
+import org.apache.beam.sdk.extensions.avro.io.AvroSink;
 import org.apache.beam.sdk.transforms.SerializableFunction;
 import org.apache.beam.sdk.util.MimeTypes;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
-  private final DataFileWriter<AvroT> writer;
+  private static final int AVRO_SYNC_INTERVAL = 256 * 1024;
+  private final @Nullable DataFileWriter<AvroT> writer;
+  private final AvroSink.@Nullable FastAvroOcfWriter<AvroT> fastWriter;
   private final Schema schema;
   private final SerializableFunction<AvroWriteRequest<T>, AvroT> toAvroRecord;
 
@@ -39,11 +45,25 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
 
     this.schema = schema;
     this.toAvroRecord = toAvroRecord;
+    DatumWriter<AvroT> datumWriter = writerFactory.apply(schema);
+    CodecFactory codec = AvroSink.fastSnappyCodecOrNull();
     // getOutputStream() is established by the superclass constructor, which the checker
     // cannot see through the partially-initialized receiver.
     @SuppressWarnings("nullness")
-    DataFileWriter<AvroT> initializedWriter =
-        new DataFileWriter<>(writerFactory.apply(schema)).create(schema, getOutputStream());
+    AvroSink.FastAvroOcfWriter<AvroT> fast =
+        AvroSink.tryCreateFastOcfWriter(
+            datumWriter, codec, schema, Collections.emptyMap(), AVRO_SYNC_INTERVAL, getOutputStream());
+    if (fast != null) {
+      this.fastWriter = fast;
+      this.writer = null;
+      return;
+    }
+    this.fastWriter = null;
+    @SuppressWarnings("nullness")
+    DataFileWriter<AvroT> initializedWriter = new DataFileWriter<>(datumWriter).setCodec(codec);
+    initializedWriter.setSyncInterval(AVRO_SYNC_INTERVAL);
+    initializedWriter.setFlushOnEveryBlock(false);
+    initializedWriter.create(schema, getOutputStream());
     this.writer = initializedWriter;
   }
 
@@ -56,7 +76,11 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
     } catch (Exception e) {
       throw new BigQueryRowSerializationException(e);
     }
-    writer.append(serializedRequest);
+    if (fastWriter != null) {
+      fastWriter.append(serializedRequest);
+    } else if (writer != null) {
+      writer.append(serializedRequest);
+    }
   }
 
   public Schema getSchema() {
@@ -65,7 +89,11 @@ class AvroRowWriter<AvroT, T> extends BigQueryRowWriter<T> {
 
   @Override
   public void close() throws IOException {
-    writer.close();
+    if (fastWriter != null) {
+      fastWriter.close();
+    } else if (writer != null) {
+      writer.close();
+    }
     super.close();
   }
 }

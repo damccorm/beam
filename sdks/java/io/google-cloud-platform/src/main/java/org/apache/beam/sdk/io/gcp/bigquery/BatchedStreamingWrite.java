@@ -228,6 +228,11 @@ class BatchedStreamingWrite<ErrorT, ElementT>
     /** The list of unique ids for each BigQuery table row. */
     private transient @Nullable Map<String, List<String>> uniqueIdsForTableRows = null;
 
+    private transient @Nullable String lastTableSpec = null;
+    private transient @Nullable List<FailsafeValueInSingleWindow<TableRow, TableRow>>
+        lastTableRowsList = null;
+    private transient @Nullable List<String> lastUniqueIdsList = null;
+
     private transient @Nullable DatasetService datasetService;
 
     private final boolean propagateSuccessfulInserts;
@@ -247,40 +252,65 @@ class BatchedStreamingWrite<ErrorT, ElementT>
     @StartBundle
     public void startBundle() {
       tableRows = new HashMap<>();
-      uniqueIdsForTableRows = new HashMap<>();
+      uniqueIdsForTableRows = ignoreInsertIds ? null : new HashMap<>();
+      lastTableSpec = null;
+      lastTableRowsList = null;
+      lastUniqueIdsList = null;
     }
 
     /** Accumulates the input into JsonTableRows and uniqueIdsForTableRows. */
     @ProcessElement
-    @RequiresNonNull({"tableRows", "uniqueIdsForTableRows", "toTableRow", "toFailsafeTableRow"})
+    @RequiresNonNull({"tableRows", "toTableRow", "toFailsafeTableRow"})
+    @SuppressWarnings("ReferenceEquality")
     public void processElement(
         @Element KV<String, TableRowInfo<ElementT>> element,
         @Timestamp Instant timestamp,
         BoundedWindow window,
         PaneInfo paneInfo) {
-      Map<String, List<FailsafeValueInSingleWindow<TableRow, TableRow>>> tableRows = this.tableRows;
-      Map<String, List<String>> uniqueIdsForTableRows = this.uniqueIdsForTableRows;
       String tableSpec = element.getKey();
-      TableRow tableRow = toTableRow.apply(element.getValue().tableRow);
-      TableRow failsafeTableRow = toFailsafeTableRow.apply(element.getValue().tableRow);
-      tableRows
-          .computeIfAbsent(tableSpec, k -> new ArrayList<>())
-          .add(
-              FailsafeValueInSingleWindow.of(
-                  tableRow, timestamp, window, paneInfo, failsafeTableRow));
-      uniqueIdsForTableRows
-          .computeIfAbsent(tableSpec, k -> new ArrayList<>())
-          .add(element.getValue().uniqueId);
+      TableRowInfo<ElementT> rowInfo = element.getValue();
+      TableRow tableRow = toTableRow.apply(rowInfo.tableRow);
+      TableRow failsafeTableRow =
+          (toFailsafeTableRow == toTableRow)
+              ? tableRow
+              : toFailsafeTableRow.apply(rowInfo.tableRow);
+
+      List<FailsafeValueInSingleWindow<TableRow, TableRow>> rowsList;
+      @Nullable List<String> idsList;
+      if (lastTableRowsList != null
+          && lastTableSpec != null
+          && (tableSpec == lastTableSpec || tableSpec.equals(lastTableSpec))) {
+        rowsList = lastTableRowsList;
+        idsList = lastUniqueIdsList;
+      } else {
+        Map<String, List<FailsafeValueInSingleWindow<TableRow, TableRow>>> tableRows =
+            this.tableRows;
+        rowsList = tableRows.computeIfAbsent(tableSpec, k -> new ArrayList<>());
+        idsList =
+            (uniqueIdsForTableRows != null)
+                ? uniqueIdsForTableRows.computeIfAbsent(tableSpec, k -> new ArrayList<>())
+                : null;
+        lastTableSpec = tableSpec;
+        lastTableRowsList = rowsList;
+        lastUniqueIdsList = idsList;
+      }
+      rowsList.add(
+          FailsafeValueInSingleWindow.of(tableRow, timestamp, window, paneInfo, failsafeTableRow));
+      if (idsList != null) {
+        idsList.add(rowInfo.uniqueId);
+      }
     }
 
     /** Writes the accumulated rows into BigQuery with streaming API. */
     @FinishBundle
-    @RequiresNonNull({"tableRows", "uniqueIdsForTableRows"})
+    @RequiresNonNull({"tableRows"})
     public void finishBundle(FinishBundleContext context) throws Exception {
       Map<String, List<FailsafeValueInSingleWindow<TableRow, TableRow>>> tableRows = this.tableRows;
-      Map<String, List<String>> uniqueIdsForTableRows = this.uniqueIdsForTableRows;
+      @Nullable Map<String, List<String>> uniqueIdsForTableRows = this.uniqueIdsForTableRows;
       List<ValueInSingleWindow<ErrorT>> failedInserts = Lists.newArrayList();
-      List<ValueInSingleWindow<TableRow>> successfulInserts = Lists.newArrayList();
+      @Nullable
+      List<ValueInSingleWindow<TableRow>> successfulInserts =
+          propagateSuccessfulInserts ? Lists.newArrayList() : null;
       BigQueryOptions options = context.getPipelineOptions().as(BigQueryOptions.class);
       for (Map.Entry<String, List<FailsafeValueInSingleWindow<TableRow, TableRow>>> entry :
           tableRows.entrySet()) {
@@ -289,17 +319,22 @@ class BatchedStreamingWrite<ErrorT, ElementT>
             getDatasetService(options),
             tableReference,
             entry.getValue(),
-            uniqueIdsForTableRows.get(entry.getKey()),
+            uniqueIdsForTableRows != null ? uniqueIdsForTableRows.get(entry.getKey()) : null,
             failedInserts,
             successfulInserts);
       }
       tableRows.clear();
-      uniqueIdsForTableRows.clear();
+      if (uniqueIdsForTableRows != null) {
+        uniqueIdsForTableRows.clear();
+      }
+      lastTableSpec = null;
+      lastTableRowsList = null;
+      lastUniqueIdsList = null;
 
       for (ValueInSingleWindow<ErrorT> row : failedInserts) {
         context.output(failedOutputTag, row.getValue(), row.getTimestamp(), row.getWindow());
       }
-      if (propagateSuccessfulInserts) {
+      if (propagateSuccessfulInserts && successfulInserts != null) {
         for (ValueInSingleWindow<TableRow> row : successfulInserts) {
           context.output(SUCCESSFUL_ROWS_TAG, row.getValue(), row.getTimestamp(), row.getWindow());
         }
@@ -397,7 +432,7 @@ class BatchedStreamingWrite<ErrorT, ElementT>
       List<FailsafeValueInSingleWindow<TableRow, TableRow>> tableRows,
       @Nullable List<String> uniqueIds,
       List<ValueInSingleWindow<ErrorT>> failedInserts,
-      List<ValueInSingleWindow<TableRow>> successfulInserts)
+      @Nullable List<ValueInSingleWindow<TableRow>> successfulInserts)
       throws InterruptedException {
     if (!tableRows.isEmpty()) {
       try {

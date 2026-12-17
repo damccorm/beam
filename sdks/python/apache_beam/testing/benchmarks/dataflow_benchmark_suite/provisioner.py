@@ -151,9 +151,12 @@ def ensure_core_gcp_fixtures(
     ds_slug = ds_key.replace('_', '-')
     if ConnectorKind.PUBSUB_READ in spec.sources:
       t = f'{infra.pubsub_prefix}-in-{ds_slug}'
-      s = f'{t}-{spec.id.lower()}-sub'
       needed_topics.add(t)
-      needed_subs.add((t, s))
+      # Provision dedicated per-side Pub/Sub subscriptions so concurrent A/B
+      # streaming jobs each receive the full message stream without stealing
+      # messages from one another.
+      needed_subs.add((t, f'{t}-{spec.id.lower()}-a-sub'))
+      needed_subs.add((t, f'{t}-{spec.id.lower()}-b-sub'))
     if ConnectorKind.PUBSUB_WRITE in spec.sinks or ConnectorKind.PUBSUB_BATCH_PUBLISH in spec.sinks:
       t = f'{infra.pubsub_prefix}-out-{spec.id.lower()}'
       needed_topics.add(t)
@@ -253,13 +256,16 @@ def resolve_benchmark_io_args(
     *,
     use_camel_case: bool,
     scale: str = 'full',
+    side: str = '',
 ) -> List[str]:
   """Builds benchmark-specific IO/dataset/topology CLI arguments for Java or Python launchers."""
   def arg(camel: str, snake: str, val: Any) -> str:
     return f'--{camel if use_camel_case else snake}={val}'
 
+  side_slug = side.strip().lower()
+  scoped_tag = f'{run_tag}_{side_slug}' if side_slug else run_tag
   ds_base = infra.dataset_base_uri.rstrip('/')
-  out_base = f'{infra.gcs_bucket.rstrip("/")}/outputs/{run_tag}/{spec.id.lower()}'
+  out_base = f'{infra.gcs_bucket.rstrip("/")}/outputs/{scoped_tag}/{spec.id.lower()}'
   ds = spec.datasets[0]
   args: List[str] = [
       arg('benchmarkId', 'benchmark_id', spec.id),
@@ -325,7 +331,7 @@ def resolve_benchmark_io_args(
     args.append(arg('inputUri', 'input_uri', f'{ds_base}/streaming_microbatch/*.jsonl'))
 
   # Output BigQuery / Iceberg / Bigtable / Spanner / Kafka / PubSub / Mock RPC bindings
-  safe_table = f"out_{spec.id.lower().replace('-', '_')}_{run_tag.replace('-', '_')}"
+  safe_table = f"out_{spec.id.lower().replace('-', '_')}_{scoped_tag.replace('-', '_')}"
   args.append(arg('bigQueryOutputTable', 'bq_output_table', infra.bq_table(safe_table)))
   args.append(arg('bigQueryOutputTablePrefix', 'bq_output_table_prefix', infra.bq_table(safe_table)))
   args.append(arg('bigQueryLookupTable', 'bq_lookup_table', infra.bq_table('periodic_reference_lookup')))
@@ -346,8 +352,9 @@ def resolve_benchmark_io_args(
 
   # Streaming messaging bindings
   ds_slug = ds.replace('_', '-')
+  sub_suffix = f'-{side_slug}-sub' if side_slug else '-sub'
   args.append(arg('pubsubInputSubscription', 'pubsub_input_subscription',
-                  f'projects/{infra.project}/subscriptions/{infra.pubsub_prefix}-in-{ds_slug}-{spec.id.lower()}-sub'))
+                  f'projects/{infra.project}/subscriptions/{infra.pubsub_prefix}-in-{ds_slug}-{spec.id.lower()}{sub_suffix}'))
   args.append(arg('pubsubOutputTopic', 'pubsub_output_topic',
                   infra.pubsub_topic(f'out-{spec.id.lower()}')))
   if use_camel_case:
@@ -357,6 +364,8 @@ def resolve_benchmark_io_args(
   args.append(arg('kafkaBootstrapServers', 'kafka_bootstrap_servers', infra.kafka_bootstrap_servers))
   kafka_topic = f'bench-{ds_slug}-1024p' if ConnectorKind.KAFKA_READ_OVERPARTITIONED in spec.sources else f'bench-{ds_slug}-64p'
   args.append(arg('kafkaInputTopic', 'kafka_input_topic', kafka_topic))
+  kafka_group = f'dfbench-{spec.id.lower()}-{scoped_tag}'.replace('_', '-')
+  args.append(arg('kafkaConsumerGroup', 'kafka_consumer_group', kafka_group))
   if use_camel_case:
     args.append(f'--kafkaSecondaryInputTopic={kafka_topic}-right')
     args.append(f'--kafkaOutputTopic=bench-out-{spec.id.lower()}')

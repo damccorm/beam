@@ -334,23 +334,59 @@ class DataflowApiClient:
   ) -> JobRunMetrics:
     """Monitors a Dataflow job until completion (or streaming soak + drain) and extracts metrics."""
     started = time.monotonic()
-    streaming_deadline = started + streaming_warmup_sec + streaming_soak_sec
+    target_soak_sec = streaming_warmup_sec + streaming_soak_sec
+    # Start the streaming warmup+soak countdown only after workers actually boot
+    # and report active execution (CurrentVcpuCount > 0, TotalVcpuTime > 0, or
+    # TotalStreamingDataProcessed > 0) so VM boot variance does not skew soak duration.
+    active_started_at: Optional[float] = None
+    streaming_deadline: Optional[float] = None
+    max_boot_wait_sec = min(timeout_sec, max(900, target_soak_sec))
     drain_requested_at: Optional[float] = None
     cancel_requested = False
 
     while True:
       job = self.get_job(job_id)
       state = job.get('currentState', 'JOB_STATE_UNKNOWN')
-      elapsed = time.monotonic() - started
-      LOG.info('[%s %s rep=%d] job=%s state=%s elapsed=%.0fs',
-               spec.id, sha[:10], repetition, job_id, state, elapsed)
+      now = time.monotonic()
+      elapsed = now - started
+      LOG.info('[%s %s rep=%d] job=%s state=%s elapsed=%.0fs active=%s',
+               spec.id, sha[:10], repetition, job_id, state, elapsed,
+               f'{now - active_started_at:.0f}s' if active_started_at is not None else 'booting')
 
       if state in TERMINAL_JOB_STATES:
         break
 
-      now = time.monotonic()
-      if spec.suite == SuiteKind.STREAMING and drain_requested_at is None and now >= streaming_deadline:
-        LOG.info('[%s %s] Streaming warmup+soak elapsed; draining job %s.', spec.id, sha[:10], job_id)
+      if spec.suite == SuiteKind.STREAMING and active_started_at is None:
+        if state == 'JOB_STATE_RUNNING':
+          try:
+            sys_m = extract_system_metrics(self.get_job_metrics(job_id))
+          except Exception as exc:
+            LOG.debug('[%s %s] Transient get_job_metrics error while waiting for workers: %s',
+                      spec.id, sha[:10], exc)
+            sys_m = {}
+          cur_vcpu = sys_m.get('CurrentVcpuCount', 0.0)
+          tot_vcpu = sys_m.get('TotalVcpuTime', 0.0)
+          tot_stream = sys_m.get('TotalStreamingDataProcessed', 0.0)
+          if cur_vcpu > 0.0 or tot_vcpu > 0.0 or tot_stream > 0.0:
+            active_started_at = now
+            streaming_deadline = active_started_at + target_soak_sec
+            LOG.info(
+                '[%s %s] Workers active after %.0fs boot (CurrentVcpuCount=%.0f, TotalVcpuTime=%.0fs); '
+                'starting %ds warmup+soak timer.',
+                spec.id, sha[:10], elapsed, cur_vcpu, tot_vcpu, target_soak_sec)
+        if active_started_at is None and elapsed >= max_boot_wait_sec:
+          LOG.warning(
+              '[%s %s] Workers did not report active within %.0fs; falling back to submission-time soak deadline.',
+              spec.id, sha[:10], max_boot_wait_sec)
+          active_started_at = now
+          streaming_deadline = active_started_at + target_soak_sec
+
+      if (spec.suite == SuiteKind.STREAMING
+          and drain_requested_at is None
+          and streaming_deadline is not None
+          and now >= streaming_deadline):
+        LOG.info('[%s %s] Streaming active warmup+soak (%ds) elapsed; draining job %s.',
+                 spec.id, sha[:10], target_soak_sec, job_id)
         self.stop_streaming_job(job_id, drain=True)
         drain_requested_at = now
       elif (drain_requested_at is not None and not cancel_requested

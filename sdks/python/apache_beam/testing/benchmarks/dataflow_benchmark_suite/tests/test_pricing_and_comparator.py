@@ -137,6 +137,114 @@ class PricingAndComparatorTest(unittest.TestCase):
         parsed = json.load(f)
       self.assertEqual(parsed['summary']['overall']['count'], 1)
 
+  def test_failed_and_cancelled_runs_excluded_from_deltas_and_summary(self):
+    spec_ok = BENCHMARKS_BY_ID['B1-I1']
+    spec_fail = BENCHMARKS_BY_ID['B14-I2']
+    spec_cancel = BENCHMARKS_BY_ID['S9-I2']
+
+    def _make(spec, sha, state, vcpu_s, end_min, job_id):
+      return build_job_run_metrics(
+          spec=spec,
+          sha=sha,
+          repetition=1,
+          project='apache-beam-testing',
+          region='us-central1',
+          job_info={
+              'id': job_id,
+              'currentState': state,
+              'startTime': '2026-12-16T10:00:00Z',
+              'currentStateTime': f'2026-12-16T10:{end_min:02d}:00Z',
+          },
+          metrics_response={
+              'metrics': [
+                  {'name': {'origin': 'dataflow/v1b3', 'name': 'TotalVcpuTime', 'context': {}}, 'scalar': vcpu_s},
+                  {'name': {'origin': 'dataflow/v1b3', 'name': 'TotalMemoryUsage', 'context': {}}, 'scalar': vcpu_s * 4096.0},
+              ]
+          },
+      )
+
+    runs_a = [
+        _make(spec_ok, 'aaaa1111', 'JOB_STATE_DONE', 1000.0, 10, 'ok-a'),
+        _make(spec_fail, 'aaaa1111', 'JOB_STATE_DONE', 1000.0, 10, 'fail-a'),
+        _make(spec_cancel, 'aaaa1111', 'JOB_STATE_DRAINED', 1000.0, 10, 'cancel-a'),
+    ]
+    runs_b = [
+        _make(spec_ok, 'bbbb2222', 'JOB_STATE_DONE', 1100.0, 11, 'ok-b'),
+        _make(spec_fail, 'bbbb2222', 'JOB_STATE_FAILED', 200.0, 2, 'fail-b'),
+        _make(spec_cancel, 'bbbb2222', 'JOB_STATE_CANCELLED', 500.0, 5, 'cancel-b'),
+    ]
+
+    comps = compare_runs('aaaa1111', 'bbbb2222', runs_a, runs_b)
+    by_id = {c.benchmark_id: c for c in comps}
+
+    self.assertTrue(by_id['B1-I1'].is_valid)
+    self.assertEqual(by_id['B1-I1'].status, 'OK')
+    self.assertAlmostEqual(by_id['B1-I1'].vcpu_delta_pct, 10.0, places=2)
+
+    self.assertFalse(by_id['B14-I2'].is_valid)
+    self.assertEqual(by_id['B14-I2'].status, 'PARTIAL')
+    self.assertIsNone(by_id['B14-I2'].vcpu_delta_pct)
+    self.assertIsNone(by_id['B14-I2'].e2e_runtime_delta_pct)
+    self.assertIsNone(by_id['B14-I2'].cost_delta_pct)
+
+    self.assertFalse(by_id['S9-I2'].is_valid)
+    self.assertEqual(by_id['S9-I2'].status, 'PARTIAL')
+    self.assertIsNone(by_id['S9-I2'].vcpu_delta_pct)
+
+    md = render_markdown_report('aaaa1111', 'bbbb2222', comps)
+    self.assertIn('## Failed / Excluded Benchmarks', md)
+    self.assertIn('B14-I2', md)
+    self.assertIn('JOB_STATE_FAILED', md)
+
+    term = render_terminal_table('aaaa1111', 'bbbb2222', comps)
+    self.assertIn('EXCLUDED FROM TOTALS/GEOMEAN (2)', term)
+    self.assertIn('B14-I2(PARTIAL)', term)
+
+    from dataflow_benchmark_suite.comparator import compute_summary
+    summary = compute_summary(comps)
+    self.assertEqual(summary['overall']['count'], 1)
+    self.assertEqual(summary['excluded_count'], 2)
+    self.assertAlmostEqual(summary['overall']['total_vcpu_sec_a'], 1000.0, places=2)
+    self.assertAlmostEqual(summary['overall']['total_vcpu_sec_b'], 1100.0, places=2)
+    self.assertAlmostEqual(summary['overall']['geomean_vcpu_delta_pct'], 10.0, places=2)
+
+  def test_streaming_throughput_normalized_metrics(self):
+    spec = BENCHMARKS_BY_ID['S6-I1']
+
+    def _make_stream(sha, vcpu_s, gib, job_id):
+      return build_job_run_metrics(
+          spec=spec,
+          sha=sha,
+          repetition=1,
+          project='apache-beam-testing',
+          region='us-central1',
+          job_info={
+              'id': job_id,
+              'currentState': 'JOB_STATE_DRAINED',
+              'startTime': '2026-12-16T10:00:00Z',
+              'currentStateTime': '2026-12-16T10:10:00Z',
+          },
+          metrics_response={
+              'metrics': [
+                  {'name': {'origin': 'dataflow/v1b3', 'name': 'TotalVcpuTime', 'context': {}}, 'scalar': vcpu_s},
+                  {'name': {'origin': 'dataflow/v1b3', 'name': 'TotalMemoryUsage', 'context': {}}, 'scalar': vcpu_s * 4096.0},
+                  {'name': {'origin': 'dataflow/v1b3', 'name': 'TotalStreamingDataProcessed', 'context': {}}, 'scalar': gib},
+              ]
+          },
+      )
+
+    run_a = _make_stream('aaaa1111', 2000.0, 20.0, 's6-a')
+    run_b = _make_stream('bbbb2222', 1800.0, 20.0, 's6-b')
+    comps = compare_runs('aaaa1111', 'bbbb2222', [run_a], [run_b])
+    c = comps[0]
+    self.assertTrue(c.is_valid)
+    self.assertAlmostEqual(c.a.vcpu_sec_per_gib, 100.0, places=2)
+    self.assertAlmostEqual(c.b.vcpu_sec_per_gib, 90.0, places=2)
+    self.assertAlmostEqual(c.vcpu_per_gib_delta_pct, -10.0, places=2)
+    self.assertIsNotNone(c.cost_per_gib_delta_pct)
+    md = render_markdown_report('aaaa1111', 'bbbb2222', comps)
+    self.assertIn('## Streaming Throughput-Normalized Metrics', md)
+
 
 if __name__ == '__main__':
   unittest.main()

@@ -388,6 +388,7 @@ def build_launch_command(
     repetition: int,
     wave_idx: int = 0,
     scale: str = 'full',
+    side: str = '',
 ) -> Tuple[List[str], str]:
   """Constructs the exact subprocess command + job_name to launch one benchmark on Dataflow."""
   suffix = f'w{wave_idx}' if spec.wave_count > 1 else ''
@@ -419,7 +420,8 @@ def build_launch_command(
         use_camel_case=True,
     )
     io_args = resolve_benchmark_io_args(
-        spec, infra, f'{run_tag}_r{repetition}{suffix}', use_camel_case=True, scale=scale)
+        spec, infra, f'{run_tag}_r{repetition}{suffix}',
+        use_camel_case=True, scale=scale, side=side)
     all_args = df_flags + io_args + ['--asyncSubmit=true']
     main_cls = (
         JAVA_STREAMING_MAIN if spec.suite == SuiteKind.STREAMING else JAVA_BATCH_MAIN)
@@ -457,7 +459,8 @@ def build_launch_command(
   if spec.sdk == SdkKind.PYTHON_XLANG_JAVA and java_img:
     df_flags.append(f'--sdk_harness_container_image_overrides=.*java.*,{java_img}')
   io_args = resolve_benchmark_io_args(
-      spec, infra, f'{run_tag}_r{repetition}{suffix}', use_camel_case=False, scale=scale)
+      spec, infra, f'{run_tag}_r{repetition}{suffix}',
+      use_camel_case=False, scale=scale, side=side)
   py_bin = artifacts.python_venv_bin or sys.executable
   mod = _python_module_for_spec(spec)
   cmd = [py_bin, '-m', mod] + io_args + df_flags + ['--async_submit']
@@ -1026,10 +1029,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
           for w in range(wcount):
             cmd_a, name_a = build_launch_command(
                 spec=spec, artifacts=artifacts_a, infra=infra, run_tag=run_tag,
-                repetition=rep, wave_idx=w, scale=args.scale)
+                repetition=rep, wave_idx=w, scale=args.scale, side='A')
             cmd_b, name_b = build_launch_command(
                 spec=spec, artifacts=artifacts_b, infra=infra, run_tag=run_tag,
-                repetition=rep, wave_idx=w, scale=args.scale)
+                repetition=rep, wave_idx=w, scale=args.scale, side='B')
             plan.append({
                 'benchmark_id': spec.id,
                 'suite': spec.suite.value,
@@ -1110,7 +1113,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             run_tag=run_tag,
             repetition=rep,
             wave_idx=wave_idx,
-            scale=args.scale)
+            scale=args.scale,
+            side=side)
         job_env = env.copy()
         if spec.sdk in (SdkKind.PYTHON, SdkKind.PYTHON_XLANG_JAVA):
           svc_overrides: Dict[str, str] = {}

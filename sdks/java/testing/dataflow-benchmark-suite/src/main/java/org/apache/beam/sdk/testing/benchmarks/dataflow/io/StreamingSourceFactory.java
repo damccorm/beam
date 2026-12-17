@@ -21,6 +21,7 @@ import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.bigquery.FieldValueList;
 import com.google.cloud.bigquery.QueryJobConfiguration;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
@@ -35,11 +36,13 @@ import org.apache.beam.sdk.io.gcp.spanner.changestreams.model.DataChangeRecord;
 import org.apache.beam.sdk.io.kafka.KafkaIO;
 import org.apache.beam.sdk.testing.benchmarks.dataflow.BenchmarkOptions;
 import org.apache.beam.sdk.testing.benchmarks.dataflow.BenchmarkRecord;
+import org.apache.beam.sdk.transforms.Combine;
 import org.apache.beam.sdk.transforms.DoFn;
+import org.apache.beam.sdk.transforms.Latest;
 import org.apache.beam.sdk.transforms.MapElements;
 import org.apache.beam.sdk.transforms.ParDo;
 import org.apache.beam.sdk.transforms.PeriodicImpulse;
-import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.transforms.Reify;
 import org.apache.beam.sdk.transforms.Watch;
 import org.apache.beam.sdk.transforms.windowing.AfterProcessingTime;
 import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
@@ -74,7 +77,8 @@ public final class StreamingSourceFactory {
         return readPubsub(p, opts.getPubsubInputSubscription(), name);
       case "kafka_read_balanced":
       case "kafka_read_overpartitioned":
-        return readKafka(p, opts.getKafkaBootstrapServers(), kafkaTopic, name);
+        return readKafka(
+            p, opts.getKafkaBootstrapServers(), kafkaTopic, opts.getKafkaConsumerGroup(), name);
       case "gcs_file_watch":
         return readGcsContinuous(p, opts.getInputUri(), name);
       case "spanner_cdc_read":
@@ -94,12 +98,20 @@ public final class StreamingSourceFactory {
 
   public static PCollection<Row> readKafka(
       Pipeline p, String bootstrapServers, String topic, String name) {
+    return readKafka(p, bootstrapServers, topic, "", name);
+  }
+
+  public static PCollection<Row> readKafka(
+      Pipeline p, String bootstrapServers, String topic, String consumerGroup, String name) {
     KafkaIO.Read<String, byte[]> read =
         KafkaIO.<String, byte[]>read()
             .withBootstrapServers(bootstrapServers)
             .withTopic(topic)
             .withKeyDeserializer(StringDeserializer.class)
             .withValueDeserializer(ByteArrayDeserializer.class);
+    if (consumerGroup != null && !consumerGroup.isEmpty()) {
+      read = read.withConsumerConfigUpdates(Collections.singletonMap("group.id", consumerGroup));
+    }
     if (bootstrapServers != null && bootstrapServers.contains(".managedkafka.")) {
       read = read.withGCPApplicationDefaultCredentials();
     }
@@ -146,20 +158,36 @@ public final class StreamingSourceFactory {
   public static PCollectionView<Map<String, String>> readPeriodicBigQueryLookup(
       Pipeline p, BenchmarkOptions opts, String name) {
     long refreshSec = Math.max(15L, opts.getSideInputRefreshSec());
-    return p.apply(
-            name + "/PeriodicImpulse",
-            PeriodicImpulse.create()
-                .startAt(Instant.now())
-                .withInterval(Duration.standardSeconds(refreshSec)))
+    PCollection<Map<String, String>> rawMaps =
+        p.apply(
+                name + "/PeriodicImpulse",
+                PeriodicImpulse.create()
+                    .startAt(Instant.now())
+                    .withInterval(Duration.standardSeconds(refreshSec)))
+            .apply(
+                name + "/GlobalRefreshWindow",
+                Window.<Instant>into(new GlobalWindows())
+                    .triggering(Repeatedly.forever(AfterProcessingTime.pastFirstElementInPane()))
+                    .discardingFiredPanes())
+            .apply(
+                name + "/LoadBqReferenceTable",
+                ParDo.of(new LoadReferenceMapDoFn(opts.getBigQueryLookupTable())));
+    return asLatestLookupView(rawMaps, name);
+  }
+
+  /**
+   * Collapses multiple periodic lookup map ticks in the global window to the latest map before
+   * materializing the singleton side input view.
+   */
+  public static PCollectionView<Map<String, String>> asLatestLookupView(
+      PCollection<Map<String, String>> rawMaps, String name) {
+    return rawMaps
+        .apply(name + "/ReifyTimestamps", Reify.timestamps())
         .apply(
-            name + "/GlobalRefreshWindow",
-            Window.<Instant>into(new GlobalWindows())
-                .triggering(Repeatedly.forever(AfterProcessingTime.pastFirstElementInPane()))
-                .discardingFiredPanes())
-        .apply(
-            name + "/LoadBqReferenceTable",
-            ParDo.of(new LoadReferenceMapDoFn(opts.getBigQueryLookupTable())))
-        .apply(name + "/AsBroadcastSingletonMap", View.asSingleton());
+            name + "/AsBroadcastSingletonMap",
+            Combine.globally(Latest.<Map<String, String>>combineFn())
+                .withoutDefaults()
+                .asSingletonView());
   }
 
   static final class PubsubMessageToRowFn extends DoFn<PubsubMessage, Row> {

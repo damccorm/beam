@@ -348,14 +348,26 @@ def build_artifacts_for_sha(
         )
         artifacts.python_arm64_container_image = None
 
+    # Verify both the benchmark suite package AND apache_beam[gcp] Dataflow runner
+    # extras are importable in the cached venv (re-install [gcp] if missing).
     check_installed = subprocess.run(
-        [venv_python, '-c', 'import apache_beam.testing.benchmarks.dataflow_benchmark_suite.pipelines.batch_analytical'],
+        [
+            venv_python, '-c',
+            'import apache_beam.testing.benchmarks.dataflow_benchmark_suite.pipelines.batch_analytical; '
+            'from apache_beam.runners.dataflow.internal import apiclient; '
+            'import google.cloud.bigquery; '
+            'assert apiclient is not None',
+        ],
         capture_output=True,
+        env=venv_env,
     )
     if check_installed.returncode != 0:
       _run_cmd(
-          [venv_python, '-m', 'pip', 'install', '--no-build-isolation', f'{artifacts.python_sdist_path}[gcp]'],
-          env=env,
+          [
+              venv_python, '-m', 'pip', 'install', '--no-build-isolation',
+              f'{artifacts.python_sdist_path}[gcp]',
+          ],
+          env=venv_env,
       )
     artifacts.python_venv_bin = venv_python
 

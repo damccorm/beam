@@ -264,6 +264,12 @@ public interface BenchmarkOptions extends PipelineOptions {
 
   void setKafkaOutputTopic(String value);
 
+  @Description("Optional Kafka consumer group.id for isolating concurrent A/B streaming runs.")
+  @Default.String("")
+  String getKafkaConsumerGroup();
+
+  void setKafkaConsumerGroup(String value);
+
   @Description("Mock RPC HTTP endpoint URL for B17/S14 (empty => deterministic in-worker latency).")
   @Default.String("")
   String getMockRpcEndpoint();

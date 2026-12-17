@@ -300,7 +300,9 @@ def _build_periodic_lookup_side_input(p, bq_lookup_table: str, refresh_sec: int)
           window.GlobalWindows(),
           trigger=trigger.Repeatedly(trigger.AfterProcessingTime(1)),
           accumulation_mode=trigger.AccumulationMode.DISCARDING)
-      | 'SideInput/LoadBQTable' >> beam.ParDo(_LoadLookup()))
+      | 'SideInput/LoadBQTable' >> beam.ParDo(_LoadLookup())
+      | 'SideInput/KeepLatest' >> beam.combiners.Latest.Globally().without_defaults(),
+      default_value={})
 
 
 def main(argv=None):
@@ -312,6 +314,7 @@ def main(argv=None):
   parser.add_argument('--pubsub_dlq_topic', default='')
   parser.add_argument('--kafka_bootstrap_servers', default='localhost:9092')
   parser.add_argument('--kafka_input_topic', default='bench-input')
+  parser.add_argument('--kafka_consumer_group', default='')
   parser.add_argument('--bq_output_table', default='')
   parser.add_argument('--bq_lookup_table', default='')
   parser.add_argument('--iceberg_warehouse', default='')
@@ -333,6 +336,8 @@ def main(argv=None):
 
     def _kafka_consumer_cfg(bootstrap: str) -> Dict[str, str]:
       cfg = {'bootstrap.servers': bootstrap}
+      if known_args.kafka_consumer_group:
+        cfg['group.id'] = known_args.kafka_consumer_group
       if '.managedkafka.' in bootstrap:
         cfg.update({
             'security.protocol': 'SASL_SSL',

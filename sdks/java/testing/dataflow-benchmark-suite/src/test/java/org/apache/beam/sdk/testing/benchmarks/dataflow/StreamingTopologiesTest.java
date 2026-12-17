@@ -30,11 +30,16 @@ import org.apache.beam.sdk.coders.StringUtf8Coder;
 import org.apache.beam.sdk.testing.PAssert;
 import org.apache.beam.sdk.testing.TestPipeline;
 import org.apache.beam.sdk.testing.TestStream;
+import org.apache.beam.sdk.testing.benchmarks.dataflow.io.StreamingSourceFactory;
 import org.apache.beam.sdk.testing.benchmarks.dataflow.streaming.AdvancedFleetStreamingTopologies;
 import org.apache.beam.sdk.testing.benchmarks.dataflow.streaming.CoreStreamingTopologies;
 import org.apache.beam.sdk.testing.benchmarks.dataflow.streaming.StatefulFleetStreamingTopologies;
 import org.apache.beam.sdk.transforms.Create;
 import org.apache.beam.sdk.transforms.View;
+import org.apache.beam.sdk.transforms.windowing.AfterProcessingTime;
+import org.apache.beam.sdk.transforms.windowing.GlobalWindows;
+import org.apache.beam.sdk.transforms.windowing.Repeatedly;
+import org.apache.beam.sdk.transforms.windowing.Window;
 import org.apache.beam.sdk.values.PCollection;
 import org.apache.beam.sdk.values.PCollectionTuple;
 import org.apache.beam.sdk.values.PCollectionView;
@@ -170,6 +175,40 @@ public class StreamingTopologiesTest {
             in, lookup, 10, 60, 4, 100L, 0.05);
     assertAtLeastOne("S21Main", s21.get(AdvancedFleetStreamingTopologies.MAIN_TAG));
 
+    p.run().waitUntilFinish();
+  }
+
+  @Test
+  public void testPeriodicLookupCollapsesMultipleImpulseTicks() {
+    Map<String, String> tick1 = new HashMap<>();
+    tick1.put("hot_0", "ref_v1");
+    Map<String, String> tick2 = new HashMap<>();
+    tick2.put("hot_0", "ref_v2");
+    tick2.put("k_1", "ref_k1_v2");
+
+    TestStream<Map<String, String>> multiTickStream =
+        TestStream.create(MapCoder.of(StringUtf8Coder.of(), StringUtf8Coder.of()))
+            .addElements(
+                TimestampedValue.of(tick1, BASE_TIME),
+                TimestampedValue.of(tick2, BASE_TIME.plus(Duration.standardMinutes(3))))
+            .advanceProcessingTime(Duration.standardMinutes(5))
+            .advanceWatermarkToInfinity();
+
+    PCollection<Map<String, String>> rawMaps =
+        p.apply("MultiTickLookup", multiTickStream)
+            .apply(
+                "GlobalRefreshWindow",
+                Window.<Map<String, String>>into(new GlobalWindows())
+                    .triggering(Repeatedly.forever(AfterProcessingTime.pastFirstElementInPane()))
+                    .discardingFiredPanes());
+
+    PCollectionView<Map<String, String>> lookup =
+        StreamingSourceFactory.asLatestLookupView(rawMaps, "TestPeriodicLookup");
+
+    PCollection<Row> in = sampleStream("MultiTickMainStream");
+    assertAtLeastOne(
+        "S9MultiTick",
+        StatefulFleetStreamingTopologies.applyS9HotColdSplitCombine(in, lookup, 60, 4));
     p.run().waitUntilFinish();
   }
 }

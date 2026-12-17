@@ -948,6 +948,44 @@ class TestJsonRowWriter(unittest.TestCase):
 
     self.assertEqual(read_rows, rows)
 
+  def test_write_row_with_floats(self):
+    rows = [
+        {
+            'score': 0.95, 'nested': {
+                'val': 1.5
+            }, 'items': [2.5, 3.0]
+        },
+        {
+            'score': -42.125, 'nested': {}, 'items': []
+        },
+    ]
+
+    with io.BytesIO() as buf:
+      with mock.patch.object(buf, 'close') as mock_close:
+        writer = JsonRowWriter(buf)
+        for row in rows:
+          writer.write(row)
+        writer.close()
+        mock_close.assert_called_once()
+
+      read_rows = [
+          json.loads(row)
+          for row in buf.getvalue().strip().decode('utf-8').split('\n')
+      ]
+
+    self.assertEqual(read_rows, rows)
+
+  def test_write_row_with_nonfinite_float_raises(self):
+    for bad_row in (
+        {'score': float('nan')},
+        {'nested': {'score': float('inf')}},
+        {'items': [1.0, float('-inf')]},
+    ):
+      with io.BytesIO() as buf:
+        writer = JsonRowWriter(buf)
+        with self.assertRaisesRegex(ValueError, JSON_COMPLIANCE_ERROR):
+          writer.write(bad_row)
+
 
 @unittest.skipIf(HttpError is None, 'GCP dependencies are not installed')
 class TestAvroRowWriter(unittest.TestCase):

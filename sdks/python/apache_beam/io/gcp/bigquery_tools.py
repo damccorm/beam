@@ -33,6 +33,7 @@ import decimal
 import io
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -1787,6 +1788,9 @@ class RowAsDictJsonCoder(coders.Coder):
 
   def to_type_hint(self):
     return Any
+
+
+_ISFINITE = math.isfinite
 
 
 def _has_nonfinite_float(obj):

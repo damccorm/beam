@@ -160,7 +160,7 @@ def ensure_core_gcp_fixtures(
       if spec.topology == 'S18':
         for i in range(6):
           needed_topics.add(f'{t}-{i}')
-    if ConnectorKind.DLQ_SINK in spec.sinks and spec.suite.value == 'streaming':
+    if ConnectorKind.DLQ_SINK in spec.sinks or spec.topology == 'B9':
       needed_topics.add(f'{infra.pubsub_prefix}-dlq-{spec.id.lower()}')
     if ConnectorKind.BIGTABLE_SCAN in spec.sources or ConnectorKind.BIGTABLE_WRITE in spec.sinks:
       needs_bigtable = True

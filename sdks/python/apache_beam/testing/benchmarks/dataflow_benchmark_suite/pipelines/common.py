@@ -16,6 +16,7 @@
 #
 """Shared schemas, deterministic hashing, and IO helpers for Python benchmarks."""
 
+import contextlib
 import hashlib
 import json
 import typing
@@ -29,6 +30,18 @@ from apache_beam.io import filesystems
 from apache_beam.io import parquetio
 from apache_beam.io import textio
 from apache_beam.io.gcp import bigquery
+from apache_beam.options.pipeline_options import CrossLanguageOptions
+from apache_beam.utils import subprocess_server
+
+
+def enter_xlang_context(options) -> contextlib.ExitStack:
+  """Enters Beam's beam_services and subprocess cache contexts for async p.run()."""
+  stack = contextlib.ExitStack()
+  stack.enter_context(
+      subprocess_server.JavaJarServer.beam_services(
+          options.view_as(CrossLanguageOptions).beam_services))
+  stack.enter_context(subprocess_server.SubprocessServer.cache_subprocesses())
+  return stack
 
 BENCHMARK_BQ_SCHEMA = {
     'fields': [
@@ -75,7 +88,7 @@ def stable_hash64(value: str) -> int:
   return int.from_bytes(digest, 'big', signed=False)
 
 
-def normalize_dict(rec: Dict[str, Any]) -> Dict[str, Any]:
+def normalize_dict(rec: Any) -> Dict[str, Any]:
   return {
       'record_key': str(rec.get('record_key', '')),
       'event_ts_ms': int(rec.get('event_ts_ms', 0) or 0),
@@ -87,7 +100,7 @@ def normalize_dict(rec: Dict[str, Any]) -> Dict[str, Any]:
   }
 
 
-def dict_to_row(rec: Dict[str, Any]) -> BenchmarkRow:
+def dict_to_row(rec: Any) -> BenchmarkRow:
   n = normalize_dict(rec)
   return BenchmarkRow(**n)
 

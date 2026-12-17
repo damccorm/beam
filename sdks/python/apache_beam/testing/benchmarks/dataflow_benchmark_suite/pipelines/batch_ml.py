@@ -527,64 +527,65 @@ def main(argv=None):
   known_args, pipeline_args = parser.parse_known_args(argv)
 
   options = PipelineOptions(pipeline_args, save_main_session=True)
-  p = beam.Pipeline(options=options)
-  topo = known_args.topology.upper()
+  with common.enter_xlang_context(options):
+    p = beam.Pipeline(options=options)
+    topo = known_args.topology.upper()
 
-  if topo == 'B12':
-    raw = p | 'B12/ReadTFRecord' >> tfrecordio.ReadFromTFRecord(known_args.input_uri)
-    train_out, eval_out = apply_b12_tft_two_phase(raw)
-    _ = train_out | 'B12/WriteTrainTFRecord' >> tfrecordio.WriteToTFRecord(
-        f'{known_args.output_uri.rstrip("/")}/train/part', file_name_suffix='.tfrecord.gz')
-    _ = eval_out | 'B12/WriteEvalTFRecord' >> tfrecordio.WriteToTFRecord(
-        f'{known_args.output_uri.rstrip("/")}/eval/part', file_name_suffix='.tfrecord.gz')
-  elif topo == 'B14':
-    if known_args.benchmark_id.upper() == 'B14-I1':
-      uris = p | 'B14/ReadImageManifest' >> textio.ReadFromText(known_args.input_uri)
-      preds, dlq = apply_b14_vision_inference(
-          uris,
-          model_uri=known_args.model_uri,
-          batch_size=known_args.batch_size,
-          use_mock=known_args.use_mock_model)
-      _ = preds | 'B14/CustomArtifactSink' >> beam.ParDo(
-          common.CustomGcsArtifactWriterDoFn(known_args.output_uri))
-      common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B14')
-    elif known_args.benchmark_id.upper() == 'B14-I2':
-      rows = common.read_bq_dicts(p, known_args.bq_input_table, 'EXPORT', 'B14')
-      preds, dlq = apply_b14_nlp_inference(
-          rows,
-          model_name=known_args.model_name or 'BAAI/bge-large-en-v1.5',
-          engine='transformers',
-          batch_size=known_args.batch_size,
-          use_mock=known_args.use_mock_model)
-      common.write_bq_dicts(preds, known_args.bq_output_table, method='FILE_LOADS', name='B14/BqFileLoads')
-      common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B14')
+    if topo == 'B12':
+      raw = p | 'B12/ReadTFRecord' >> tfrecordio.ReadFromTFRecord(known_args.input_uri)
+      train_out, eval_out = apply_b12_tft_two_phase(raw)
+      _ = train_out | 'B12/WriteTrainTFRecord' >> tfrecordio.WriteToTFRecord(
+          f'{known_args.output_uri.rstrip("/")}/train/part', file_name_suffix='.tfrecord.gz')
+      _ = eval_out | 'B12/WriteEvalTFRecord' >> tfrecordio.WriteToTFRecord(
+          f'{known_args.output_uri.rstrip("/")}/eval/part', file_name_suffix='.tfrecord.gz')
+    elif topo == 'B14':
+      if known_args.benchmark_id.upper() == 'B14-I1':
+        uris = p | 'B14/ReadImageManifest' >> textio.ReadFromText(known_args.input_uri)
+        preds, dlq = apply_b14_vision_inference(
+            uris,
+            model_uri=known_args.model_uri,
+            batch_size=known_args.batch_size,
+            use_mock=known_args.use_mock_model)
+        _ = preds | 'B14/CustomArtifactSink' >> beam.ParDo(
+            common.CustomGcsArtifactWriterDoFn(known_args.output_uri))
+        common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B14')
+      elif known_args.benchmark_id.upper() == 'B14-I2':
+        rows = common.read_bq_dicts(p, known_args.bq_input_table, 'EXPORT', 'B14')
+        preds, dlq = apply_b14_nlp_inference(
+            rows,
+            model_name=known_args.model_name or 'BAAI/bge-large-en-v1.5',
+            engine='transformers',
+            batch_size=known_args.batch_size,
+            use_mock=known_args.use_mock_model)
+        common.write_bq_dicts(preds, known_args.bq_output_table, method='FILE_LOADS', name='B14/BqFileLoads')
+        common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B14')
+      else:
+        rows = common.read_bq_dicts(p, known_args.bq_input_table, 'DIRECT_READ', 'B14')
+        preds, dlq = apply_b14_nlp_inference(
+            rows,
+            model_name=known_args.model_name or 'meta-llama/Llama-3.1-8B-Instruct',
+            engine=known_args.engine or 'vllm',
+            batch_size=known_args.batch_size,
+            max_new_tokens=known_args.max_new_tokens,
+            row_slice=known_args.row_slice or 100_000,
+            use_mock=known_args.use_mock_model)
+        common.write_bq_dicts(
+            preds,
+            known_args.bq_output_table,
+            method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
+            at_least_once=False,
+            name='B14/BqSwa')
+        common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B14')
+    elif topo == 'B18':
+      rows = common.read_parquet_dicts(p, known_args.input_uri, 'B18')
+      preds, evals = apply_b18_cpu_ml_and_eval(
+          rows, onnx_model_uri=known_args.model_uri, batch_size=known_args.batch_size)
+      common.write_parquet_dicts(preds, f'{known_args.output_uri.rstrip("/")}/preds', 'B18/Preds')
+      common.write_parquet_dicts(evals, f'{known_args.output_uri.rstrip("/")}/eval', 'B18/Eval')
     else:
-      rows = common.read_bq_dicts(p, known_args.bq_input_table, 'DIRECT_READ', 'B14')
-      preds, dlq = apply_b14_nlp_inference(
-          rows,
-          model_name=known_args.model_name or 'meta-llama/Llama-3.1-8B-Instruct',
-          engine=known_args.engine or 'vllm',
-          batch_size=known_args.batch_size,
-          max_new_tokens=known_args.max_new_tokens,
-          row_slice=known_args.row_slice or 100_000,
-          use_mock=known_args.use_mock_model)
-      common.write_bq_dicts(
-          preds,
-          known_args.bq_output_table,
-          method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
-          at_least_once=False,
-          name='B14/BqSwa')
-      common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B14')
-  elif topo == 'B18':
-    rows = common.read_parquet_dicts(p, known_args.input_uri, 'B18')
-    preds, evals = apply_b18_cpu_ml_and_eval(
-        rows, onnx_model_uri=known_args.model_uri, batch_size=known_args.batch_size)
-    common.write_parquet_dicts(preds, f'{known_args.output_uri.rstrip("/")}/preds', 'B18/Preds')
-    common.write_parquet_dicts(evals, f'{known_args.output_uri.rstrip("/")}/eval', 'B18/Eval')
-  else:
-    raise ValueError(f'Unsupported Python ML batch topology: {topo}')
+      raise ValueError(f'Unsupported Python ML batch topology: {topo}')
 
-  result = p.run()
+    result = p.run()
   if hasattr(result, 'job_id'):
     print(f'SUBMITTED_JOB_ID={result.job_id()}')
   if not known_args.async_submit:

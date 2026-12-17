@@ -181,11 +181,16 @@ public final class BatchSinkFactory {
     Map<String, Object> catalogProps = new HashMap<>();
     catalogProps.put("type", "hadoop");
     catalogProps.put("warehouse", opts.getIcebergWarehouse());
+    catalogProps.put("io-impl", "org.apache.iceberg.gcp.gcs.GCSFileIO");
+
+    Map<String, String> confProps = new HashMap<>();
+    confProps.put("fs.gs.auth.type", "APPLICATION_DEFAULT");
 
     Map<String, Object> config = new HashMap<>();
     config.put("table", opts.getIcebergOutputTable());
     config.put("catalog_name", opts.getIcebergCatalogName());
     config.put("catalog_properties", catalogProps);
+    config.put("config_properties", confProps);
 
     PCollectionRowTuple.of(Managed.ManagedTransform.INPUT, rows)
         .apply(name + "/ManagedIcebergWrite", Managed.write(Managed.ICEBERG).withConfig(config));

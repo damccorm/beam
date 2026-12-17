@@ -327,124 +327,129 @@ def main(argv=None):
   known_args, pipeline_args = parser.parse_known_args(argv)
 
   options = PipelineOptions(pipeline_args, streaming=True, save_main_session=True)
-  p = beam.Pipeline(options=options)
-  bid = known_args.benchmark_id.upper()
+  with common.enter_xlang_context(options):
+    p = beam.Pipeline(options=options)
+    bid = known_args.benchmark_id.upper()
 
-  def _kafka_consumer_cfg(bootstrap: str) -> Dict[str, str]:
-    cfg = {'bootstrap.servers': bootstrap}
-    if '.managedkafka.' in bootstrap:
-      cfg.update({
-          'security.protocol': 'SASL_SSL',
-          'sasl.mechanism': 'OAUTHBEARER',
-          'sasl.login.callback.handler.class':
-              'com.google.cloud.hosted.kafka.auth.GcpLoginCallbackHandler',
-          'sasl.jaas.config':
-              'org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required;',
-      })
-    return cfg
+    def _kafka_consumer_cfg(bootstrap: str) -> Dict[str, str]:
+      cfg = {'bootstrap.servers': bootstrap}
+      if '.managedkafka.' in bootstrap:
+        cfg.update({
+            'security.protocol': 'SASL_SSL',
+            'sasl.mechanism': 'OAUTHBEARER',
+            'sasl.login.callback.handler.class':
+                'com.google.cloud.hosted.kafka.auth.GcpLoginCallbackHandler',
+            'sasl.jaas.config':
+                'org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required;',
+        })
+      return cfg
 
-  if bid == 'S1-I7':
-    inp = (
-        p
-        | 'S1/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
-        | 'S1/Parse' >> beam.Map(lambda b: common.parse_json_or_csv(b.decode('utf-8', errors='replace'))))
-    out = apply_s1_passthrough(inp)
-    _ = (
-        out
-        | 'S1/ToBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
-        | 'S1/WritePubsub' >> pubsub.WriteToPubSub(topic=known_args.pubsub_output_topic))
-  elif bid == 'S1-I12':
-    inp = (
-        p
-        | 'S1/ReadKafkaXlang' >> ReadFromKafka(
-            consumer_config=_kafka_consumer_cfg(known_args.kafka_bootstrap_servers),
-            topics=[known_args.kafka_input_topic])
-        | 'S1/Parse' >> beam.Map(lambda kv: common.parse_json_or_csv(kv[1].decode('utf-8', errors='replace'))))
-    rows = apply_s1_passthrough(inp) | 'S1/ToBeamRow' >> beam.Map(common.dict_to_row).with_output_types(common.BenchmarkRow)
-    iceberg_cfg = {
-        'table': known_args.iceberg_output_table,
-        'catalog_name': 'benchmark_catalog',
-        'catalog_properties': {
-            'type': 'hadoop',
-            'warehouse': known_args.iceberg_warehouse,
-        },
-        'triggering_frequency_seconds': known_args.iceberg_trigger_sec,
-    }
-    _ = rows | 'S1/WriteManagedIceberg' >> managed.Write(managed.ICEBERG, config=iceberg_cfg)
-  elif bid == 'S2-I2':
-    inp = (
-        p
-        | 'S2/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
-        | 'S2/Parse' >> beam.Map(lambda b: common.parse_json_or_csv(b.decode('utf-8', errors='replace'))))
-    out = apply_s2_streaming_gbk(inp, window_sec=known_args.window_sec)
-    _ = (
-        out
-        | 'S2/ToBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
-        | 'S2/WritePubsub' >> pubsub.WriteToPubSub(topic=known_args.pubsub_output_topic))
-  elif bid == 'S8-I3':
-    inp = (
-        p
-        | 'S8/ReadKafkaXlang' >> ReadFromKafka(
-            consumer_config=_kafka_consumer_cfg(known_args.kafka_bootstrap_servers),
-            topics=[known_args.kafka_input_topic])
-        | 'S8/Parse' >> beam.Map(lambda kv: common.parse_json_or_csv(kv[1].decode('utf-8', errors='replace'))))
-    lookup = _build_periodic_lookup_side_input(
-        p, known_args.bq_lookup_table, known_args.side_input_refresh_sec)
-    main_out, dlq_out = apply_s8_side_input_combine(
-        inp, lookup, window_sec=known_args.window_sec, dlq_rate=known_args.dlq_rate)
-    common.write_bq_dicts(
-        main_out,
-        known_args.bq_output_table,
-        method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
-        at_least_once=True,
-        write_disposition=bigquery.BigQueryDisposition.WRITE_APPEND,
-        name='S8/BqAlo')
-    if known_args.pubsub_dlq_topic:
+    if bid == 'S1-I7':
+      inp = (
+          p
+          | 'S1/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
+          | 'S1/Parse' >> beam.Map(lambda b: common.parse_json_or_csv(b.decode('utf-8', errors='replace'))))
+      out = apply_s1_passthrough(inp)
       _ = (
-          dlq_out
-          | 'S8/DlqBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
-          | 'S8/WriteDlq' >> pubsub.WriteToPubSub(topic=known_args.pubsub_dlq_topic))
-  elif bid == 'S22-I1':
-    raw = p | 'S22/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
-    preds, dlq = apply_s22_distilbert_streaming(
-        raw,
-        model_uri=known_args.model_uri,
-        batch_size=known_args.batch_size,
-        use_mock=known_args.use_mock_model)
-    _ = (
-        preds
-        | 'S22/ToBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
-        | 'S22/WritePubsub' >> pubsub.WriteToPubSub(topic=known_args.pubsub_output_topic))
-    if known_args.pubsub_dlq_topic:
+          out
+          | 'S1/ToBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
+          | 'S1/WritePubsub' >> pubsub.WriteToPubSub(topic=known_args.pubsub_output_topic))
+    elif bid == 'S1-I12':
+      inp = (
+          p
+          | 'S1/ReadKafkaXlang' >> ReadFromKafka(
+              consumer_config=_kafka_consumer_cfg(known_args.kafka_bootstrap_servers),
+              topics=[known_args.kafka_input_topic])
+          | 'S1/Parse' >> beam.Map(lambda kv: common.parse_json_or_csv(kv[1].decode('utf-8', errors='replace'))))
+      rows = apply_s1_passthrough(inp) | 'S1/ToBeamRow' >> beam.Map(common.dict_to_row).with_output_types(common.BenchmarkRow)
+      iceberg_cfg = {
+          'table': known_args.iceberg_output_table,
+          'catalog_name': 'benchmark_catalog',
+          'catalog_properties': {
+              'type': 'hadoop',
+              'warehouse': known_args.iceberg_warehouse,
+              'io-impl': 'org.apache.iceberg.gcp.gcs.GCSFileIO',
+          },
+          'config_properties': {
+              'fs.gs.auth.type': 'APPLICATION_DEFAULT',
+          },
+          'triggering_frequency_seconds': known_args.iceberg_trigger_sec,
+      }
+      _ = rows | 'S1/WriteManagedIceberg' >> managed.Write(managed.ICEBERG, config=iceberg_cfg)
+    elif bid == 'S2-I2':
+      inp = (
+          p
+          | 'S2/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
+          | 'S2/Parse' >> beam.Map(lambda b: common.parse_json_or_csv(b.decode('utf-8', errors='replace'))))
+      out = apply_s2_streaming_gbk(inp, window_sec=known_args.window_sec)
       _ = (
-          dlq
-          | 'S22/DlqBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
-          | 'S22/WriteDlq' >> pubsub.WriteToPubSub(topic=known_args.pubsub_dlq_topic))
-  elif bid == 'S22-I2':
-    raw = p | 'S22/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
-    preds, dlq = apply_s22_efficientnet_rightfit(
-        raw,
-        model_uri=known_args.model_uri,
-        batch_size=known_args.batch_size,
-        use_mock=known_args.use_mock_model)
-    common.write_bq_dicts(
-        preds,
-        known_args.bq_output_table,
-        method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
-        at_least_once=False,
-        triggering_frequency=5,
-        num_streams=128,
-        write_disposition=bigquery.BigQueryDisposition.WRITE_APPEND,
-        name='S22/BqSwaEo')
-    if known_args.pubsub_dlq_topic:
+          out
+          | 'S2/ToBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
+          | 'S2/WritePubsub' >> pubsub.WriteToPubSub(topic=known_args.pubsub_output_topic))
+    elif bid == 'S8-I3':
+      inp = (
+          p
+          | 'S8/ReadKafkaXlang' >> ReadFromKafka(
+              consumer_config=_kafka_consumer_cfg(known_args.kafka_bootstrap_servers),
+              topics=[known_args.kafka_input_topic])
+          | 'S8/Parse' >> beam.Map(lambda kv: common.parse_json_or_csv(kv[1].decode('utf-8', errors='replace'))))
+      lookup = _build_periodic_lookup_side_input(
+          p, known_args.bq_lookup_table, known_args.side_input_refresh_sec)
+      main_out, dlq_out = apply_s8_side_input_combine(
+          inp, lookup, window_sec=known_args.window_sec, dlq_rate=known_args.dlq_rate)
+      common.write_bq_dicts(
+          main_out,
+          known_args.bq_output_table,
+          method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
+          at_least_once=True,
+          write_disposition=bigquery.BigQueryDisposition.WRITE_APPEND,
+          name='S8/BqAlo')
+      if known_args.pubsub_dlq_topic:
+        _ = (
+            dlq_out
+            | 'S8/DlqBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
+            | 'S8/WriteDlq' >> pubsub.WriteToPubSub(topic=known_args.pubsub_dlq_topic))
+    elif bid == 'S22-I1':
+      raw = p | 'S22/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
+      preds, dlq = apply_s22_distilbert_streaming(
+          raw,
+          model_uri=known_args.model_uri,
+          batch_size=known_args.batch_size,
+          use_mock=known_args.use_mock_model)
       _ = (
-          dlq
-          | 'S22/DlqBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
-          | 'S22/WriteDlq' >> pubsub.WriteToPubSub(topic=known_args.pubsub_dlq_topic))
-  else:
-    raise ValueError(f'Unsupported Python streaming benchmark_id: {bid}')
+          preds
+          | 'S22/ToBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
+          | 'S22/WritePubsub' >> pubsub.WriteToPubSub(topic=known_args.pubsub_output_topic))
+      if known_args.pubsub_dlq_topic:
+        _ = (
+            dlq
+            | 'S22/DlqBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
+            | 'S22/WriteDlq' >> pubsub.WriteToPubSub(topic=known_args.pubsub_dlq_topic))
+    elif bid == 'S22-I2':
+      raw = p | 'S22/ReadPubsub' >> pubsub.ReadFromPubSub(subscription=known_args.pubsub_input_subscription)
+      preds, dlq = apply_s22_efficientnet_rightfit(
+          raw,
+          model_uri=known_args.model_uri,
+          batch_size=known_args.batch_size,
+          use_mock=known_args.use_mock_model)
+      common.write_bq_dicts(
+          preds,
+          known_args.bq_output_table,
+          method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
+          at_least_once=False,
+          triggering_frequency=5,
+          num_streams=128,
+          write_disposition=bigquery.BigQueryDisposition.WRITE_APPEND,
+          name='S22/BqSwaEo')
+      if known_args.pubsub_dlq_topic:
+        _ = (
+            dlq
+            | 'S22/DlqBytes' >> beam.Map(lambda r: json.dumps(r).encode('utf-8'))
+            | 'S22/WriteDlq' >> pubsub.WriteToPubSub(topic=known_args.pubsub_dlq_topic))
+    else:
+      raise ValueError(f'Unsupported Python streaming benchmark_id: {bid}')
 
-  result = p.run()
+    result = p.run()
   if hasattr(result, 'job_id'):
     print(f'SUBMITTED_JOB_ID={result.job_id()}')
   if not known_args.async_submit:

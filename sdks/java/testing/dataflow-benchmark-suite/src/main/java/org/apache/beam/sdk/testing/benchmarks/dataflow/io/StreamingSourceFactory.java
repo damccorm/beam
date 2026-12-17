@@ -25,6 +25,7 @@ import java.util.HashMap;
 import java.util.Map;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.coders.RowCoder;
+import org.apache.beam.sdk.extensions.gcp.options.GcpOptions;
 import org.apache.beam.sdk.io.FileIO;
 import org.apache.beam.sdk.io.TextIO;
 import org.apache.beam.sdk.io.gcp.pubsub.PubsubIO;
@@ -124,9 +125,11 @@ public final class StreamingSourceFactory {
   }
 
   public static PCollection<Row> readSpannerCdc(Pipeline p, BenchmarkOptions opts, String name) {
+    String projectId = opts.as(GcpOptions.class).getProject();
     return p.apply(
             name + "/SpannerCdcRead",
             SpannerIO.readChangeStream()
+                .withProjectId(projectId)
                 .withInstanceId(opts.getSpannerInstanceId())
                 .withDatabaseId(opts.getSpannerDatabaseId())
                 .withChangeStreamName(opts.getSpannerChangeStreamName())

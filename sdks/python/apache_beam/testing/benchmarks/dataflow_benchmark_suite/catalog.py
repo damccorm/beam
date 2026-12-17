@@ -268,9 +268,9 @@ class BenchmarkSpec:
         service_options.append(
             f"auto_vm_selection_machine_families={'|'.join(avm.families)}")
       if avm.cpu_count is not None:
-        service_options.append(f'auto_vm_selection_cpu_count={avm.cpu_count}')
+        flags.append(opt('resourceHints', 'resource_hints', f'cpu_count={avm.cpu_count}'))
       if avm.min_ram_gb is not None:
-        service_options.append(f'auto_vm_selection_min_ram={avm.min_ram_gb}GB')
+        flags.append(opt('resourceHints', 'resource_hints', f'min_ram={avm.min_ram_gb}GB'))
       if avm.streaming_rightfitting:
         experiments.append('enable_streaming_rightfitting')
     else:
@@ -290,7 +290,17 @@ class BenchmarkSpec:
       service_options.append(
           f'worker_accelerator=type:{pool.gpu_type};count:{pool.gpu_count};install-nvidia-driver')
 
-    if pool.fixed_workers is not None:
+    if self.scheduling_mode == SchedulingMode.FLEXRS:
+      # Dataflow FlexRS requires omitting --autoscalingAlgorithm / --autoscaling_algorithm.
+      max_w = _cap(pool.fixed_workers if pool.fixed_workers is not None else pool.max_workers)
+      init_w = _cap(pool.initial_workers)
+      if init_w is not None and max_w is not None and init_w > max_w:
+        init_w = max_w
+      if init_w is not None:
+        flags.append(opt('numWorkers', 'num_workers', init_w))
+      if max_w is not None:
+        flags.append(opt('maxNumWorkers', 'max_num_workers', max_w))
+    elif pool.fixed_workers is not None:
       flags.append(opt('autoscalingAlgorithm', 'autoscaling_algorithm', 'NONE'))
       flags.append(opt('numWorkers', 'num_workers', _cap(pool.fixed_workers)))
     else:
@@ -313,11 +323,13 @@ class BenchmarkSpec:
     if sdk_container_image:
       flags.append(
           opt('sdkContainerImage', 'sdk_container_image', sdk_container_image))
-    if sdk_location and not use_camel_case and not sdk_container_image:
-      flags.append(f'--sdk_location={sdk_location}')
+    if not use_camel_case:
+      if sdk_container_image:
+        flags.append('--sdk_location=container')
+      elif sdk_location:
+        flags.append(f'--sdk_location={sdk_location}')
     if dataflow_worker_jar and use_camel_case and self.runner_mode == RunnerMode.RUNNER_V1:
       flags.append(f'--dataflowWorkerJar={dataflow_worker_jar}')
-      flags.append('--workerHarnessContainerImage=')
 
     # Deduplicate preserving order.
     dedup_exp = list(dict.fromkeys(experiments))

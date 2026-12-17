@@ -196,33 +196,34 @@ def main(argv=None):
 
   is_replay = known_args.dataset_id in ('replayed_sentences_50k', 'replayed_imagenet_50k_uris')
   options = PipelineOptions(pipeline_args, streaming=is_replay, save_main_session=True)
-  p = beam.Pipeline(options=options)
+  with common.enter_xlang_context(options):
+    p = beam.Pipeline(options=options)
 
-  if known_args.dataset_id == 'kaggle_criteo_scaled':
-    materialize_criteo(p, known_args.dataset_base_uri, known_args.scale)
-  elif known_args.dataset_id == 'synthetic_media_dicom_blobs':
-    materialize_media_dicom(p, known_args.dataset_base_uri, known_args.scale)
-  elif known_args.dataset_id in ('imagenet_1m_jpegs', 'sentences_2m_nlp'):
-    materialize_ml_corpora(
-        p, known_args.dataset_id, known_args.dataset_base_uri, known_args.bq_dataset, known_args.scale)
-  elif known_args.dataset_id == 'replayed_sentences_50k':
-    run_streaming_corpus_replayer(
-        p,
-        seed_uri='gs://apache-beam-ml/testing/inputs/sentences_50k.txt',
-        pubsub_topic=known_args.pubsub_output_topic,
-        rate_mps=known_args.rate_mps,
-        dlq_rate=0.005)
-  elif known_args.dataset_id == 'replayed_imagenet_50k_uris':
-    run_streaming_corpus_replayer(
-        p,
-        seed_uri='gs://apache-beam-ml/testing/inputs/it_imagenet_validation_inputs.txt',
-        pubsub_topic=known_args.pubsub_output_topic,
-        rate_mps=known_args.rate_mps,
-        dlq_rate=0.01)
-  else:
-    raise ValueError(f'Unsupported Python dataset_id: {known_args.dataset_id}')
+    if known_args.dataset_id == 'kaggle_criteo_scaled':
+      materialize_criteo(p, known_args.dataset_base_uri, known_args.scale)
+    elif known_args.dataset_id == 'synthetic_media_dicom_blobs':
+      materialize_media_dicom(p, known_args.dataset_base_uri, known_args.scale)
+    elif known_args.dataset_id in ('imagenet_1m_jpegs', 'sentences_2m_nlp'):
+      materialize_ml_corpora(
+          p, known_args.dataset_id, known_args.dataset_base_uri, known_args.bq_dataset, known_args.scale)
+    elif known_args.dataset_id == 'replayed_sentences_50k':
+      run_streaming_corpus_replayer(
+          p,
+          seed_uri='gs://apache-beam-ml/testing/inputs/sentences_50k.txt',
+          pubsub_topic=known_args.pubsub_output_topic,
+          rate_mps=known_args.rate_mps,
+          dlq_rate=0.005)
+    elif known_args.dataset_id == 'replayed_imagenet_50k_uris':
+      run_streaming_corpus_replayer(
+          p,
+          seed_uri='gs://apache-beam-ml/testing/inputs/it_imagenet_validation_inputs.txt',
+          pubsub_topic=known_args.pubsub_output_topic,
+          rate_mps=known_args.rate_mps,
+          dlq_rate=0.01)
+    else:
+      raise ValueError(f'Unsupported Python dataset_id: {known_args.dataset_id}')
 
-  result = p.run()
+    result = p.run()
   if hasattr(result, 'job_id'):
     print(f'SUBMITTED_JOB_ID={result.job_id()}')
   if not known_args.async_submit:

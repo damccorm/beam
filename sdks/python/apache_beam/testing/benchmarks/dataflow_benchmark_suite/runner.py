@@ -43,6 +43,7 @@ from .catalog import ALL_BENCHMARKS
 from .catalog import BenchmarkSpec
 from .catalog import ConnectorKind
 from .catalog import RunnerMode
+from .catalog import SchedulingMode
 from .catalog import SdkKind
 from .catalog import SuiteKind
 from .catalog import select_benchmarks
@@ -101,15 +102,9 @@ def _metrics_from_dict(d: Dict[str, Any]) -> JobRunMetrics:
   cb = CostBreakdown(
       vcpu_cost_usd=float(cb_raw.get('vcpu_cost_usd', 0.0)),
       memory_cost_usd=float(cb_raw.get('memory_cost_usd', 0.0)),
-      pd_cost_usd=float(cb_raw.get('pd_cost_usd', 0.0)),
-      ssd_cost_usd=float(cb_raw.get('ssd_cost_usd', 0.0)),
-      hyperdisk_cost_usd=float(cb_raw.get('hyperdisk_cost_usd', 0.0)),
-      shuffle_cost_usd=float(cb_raw.get('shuffle_cost_usd', 0.0)),
-      streaming_data_cost_usd=float(cb_raw.get('streaming_data_cost_usd', 0.0)),
-      secu_cost_usd=float(cb_raw.get('secu_cost_usd', 0.0)),
+      disk_cost_usd=float(cb_raw.get('disk_cost_usd', 0.0)),
+      shuffle_or_streaming_cost_usd=float(cb_raw.get('shuffle_or_streaming_cost_usd', 0.0)),
       gpu_cost_usd=float(cb_raw.get('gpu_cost_usd', 0.0)),
-      total_cost_usd=float(cb_raw.get('total_cost_usd', d.get('dataflow_cost_usd', 0.0))),
-      billing_mode=str(cb_raw.get('billing_mode', 'batch_on_demand')),
   )
   return JobRunMetrics(
       benchmark_id=d['benchmark_id'],
@@ -202,7 +197,7 @@ class LiveStateStore:
             'cost_delta_pct': None,
             'error': None,
         }
-      else:
+      elif 'order' not in self._state['benchmarks'][s.id]:
         self._state['benchmarks'][s.id]['order'] = idx
 
     self._recompute_summary_locked()
@@ -310,7 +305,12 @@ class LiveStateStore:
       sl = side.lower()
       b = self._state['benchmarks'][bid]
       b[f'state_{sl}'] = 'FAILED'
-      short_err = f'{side}: {error_msg.strip().splitlines()[-1][:220]}'
+      non_empty = [
+          ln.strip() for ln in error_msg.strip().splitlines()
+          if ln.strip() and ln.strip() not in (']', '}', ')', '>')
+      ]
+      summary_line = non_empty[-1] if non_empty else error_msg.strip()
+      short_err = f'{side}: {summary_line[:240]}'
       b['error'] = f"{b['error']} | {short_err}" if b.get('error') else short_err
       sa, sb = b['state_a'], b['state_b']
       if sa in ('RUNNING', 'SUBMITTING') or sb in ('RUNNING', 'SUBMITTING'):
@@ -426,6 +426,7 @@ def build_launch_command(
     cmd = [
         os.path.join(artifacts.worktree_dir, 'gradlew'),
         '--no-daemon',
+        '-PenableCheckerFramework=false',
         ':sdks:java:testing:dataflow-benchmark-suite:runBenchmark',
         f'-Pbenchmark.mainClass={main_cls}',
         f"-Pbenchmark.args={' '.join(all_args)}",
@@ -437,6 +438,10 @@ def build_launch_command(
       artifacts.python_arm64_container_image
       if spec.worker_pool.is_arm64
       else artifacts.python_container_image)
+  java_img = (
+      artifacts.java_arm64_container_image
+      if spec.worker_pool.is_arm64
+      else artifacts.java_container_image)
   df_flags = spec.build_dataflow_flags(
       project=infra.project,
       region=infra.region,
@@ -449,6 +454,8 @@ def build_launch_command(
       scale=scale,
       use_camel_case=False,
   )
+  if spec.sdk == SdkKind.PYTHON_XLANG_JAVA and java_img:
+    df_flags.append(f'--sdk_harness_container_image_overrides=.*java.*,{java_img}')
   io_args = resolve_benchmark_io_args(
       spec, infra, f'{run_tag}_r{repetition}{suffix}', use_camel_case=False, scale=scale)
   py_bin = artifacts.python_venv_bin or sys.executable
@@ -503,15 +510,25 @@ def _materialize_batch_datasets(
   }
   ds_base = infra.dataset_base_uri.rstrip('/')
 
-  for ds_id in needed['batch']:
+  def _materialize_one(ds_id: str) -> None:
     marker = f'{ds_base}/{ds_id}/'
     if ds_id == 'bigtable_entities_and_avro_signals':
       marker = f'{ds_base}/bigtable_signals_avro/'
-    if skip_existing and not dry_run and ds_id != 'sentences_2m_nlp' and _gcs_prefix_non_empty(marker):
-      LOG.info('Dataset %s already materialized at %s; skipping.', ds_id, marker)
-      if state_store:
-        state_store.log_event(f'Reusing existing batch dataset: {ds_id}')
-      continue
+    if skip_existing and not dry_run:
+      if ds_id == 'sentences_2m_nlp':
+        bq_chk = subprocess.run(
+            ['bq', 'show', f'{infra.project}:{infra.bq_dataset}.sentences_2m_nlp'],
+            capture_output=True, text=True)
+        if bq_chk.returncode == 0:
+          LOG.info('Dataset %s already exists in BigQuery; skipping.', ds_id)
+          if state_store:
+            state_store.log_event(f'Reusing existing batch dataset: {ds_id}')
+          return
+      elif _gcs_prefix_non_empty(marker):
+        LOG.info('Dataset %s already materialized at %s; skipping.', ds_id, marker)
+        if state_store:
+          state_store.log_event(f'Reusing existing batch dataset: {ds_id}')
+        return
 
     if ds_id in py_batch_datasets:
       py_bin = artifacts.python_venv_bin or sys.executable
@@ -531,6 +548,7 @@ def _materialize_batch_datasets(
       ]
       if artifacts.python_container_image:
         cmd.append(f'--sdk_container_image={artifacts.python_container_image}')
+        cmd.append('--sdk_location=container')
       if infra.subnetwork:
         cmd.append(f'--subnetwork={infra.subnetwork}')
     else:
@@ -557,18 +575,33 @@ def _materialize_batch_datasets(
       cmd = [
           os.path.join(artifacts.worktree_dir, 'gradlew'),
           '--no-daemon',
+          '-PenableCheckerFramework=false',
           ':sdks:java:testing:dataflow-benchmark-suite:runBenchmark',
           f'-Pbenchmark.mainClass={JAVA_DATASET_GEN_MAIN}',
           f"-Pbenchmark.args={' '.join(gen_arg_list)}",
       ]
     if dry_run:
       LOG.info('[dry-run] Materialize batch dataset %s: %s', ds_id, ' '.join(cmd))
-    else:
+      return
+    try:
       if state_store:
         state_store.log_event(f'Materializing batch dataset: {ds_id} (scale={scale})')
       subprocess.check_call(cmd, cwd=artifacts.worktree_dir, env=env)
       if state_store:
         state_store.log_event(f'Materialized batch dataset: {ds_id}')
+    except Exception as exc:
+      LOG.error('Batch dataset materialization failed for %s: %s', ds_id, exc)
+      if state_store:
+        state_store.log_event(f'WARNING: Batch dataset {ds_id} failed: {exc}')
+
+  if dry_run:
+    for ds_id in needed['batch']:
+      _materialize_one(ds_id)
+  else:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+      futs = [pool.submit(_materialize_one, ds_id) for ds_id in needed['batch']]
+      for fut in as_completed(futs):
+        fut.result()
 
 
 def _start_streaming_loadgens(
@@ -630,6 +663,7 @@ def _start_streaming_loadgens(
       ]
       if artifacts.python_container_image:
         cmd.append(f'--sdk_container_image={artifacts.python_container_image}')
+        cmd.append('--sdk_location=container')
       if infra.subnetwork:
         cmd.append(f'--subnetwork={infra.subnetwork}')
       if dry_run:
@@ -660,8 +694,16 @@ def _start_streaming_loadgens(
         transport = tr_key
         k_topic = f'bench-{ds_slug}-64p'
 
+      tr_short = {
+          'pubsub': 'ps',
+          'kafka_64p': 'k64',
+          'kafka_64p_right': 'k64r',
+          'kafka_1024p': 'k1024',
+          'gcs_files': 'gcsf',
+          'spanner_cdc': 'spcdc',
+      }.get(tr_key, tr_key[:8])
       rate = 250 if scale != 'full' else 110000
-      lg_name = f'dfbench-lg-{ds_slug[:18]}-{tr_key[:8]}-{run_tag}'[:63].replace('_', '-').rstrip('-')
+      lg_name = f'dfbench-lg-{ds_slug[:20]}-{tr_short}-{run_tag}'[:63].replace('_', '-').rstrip('-')
       lg_arg_list = [
           '--runner=DataflowRunner',
           '--streaming=true',
@@ -691,6 +733,7 @@ def _start_streaming_loadgens(
       cmd = [
           os.path.join(artifacts.worktree_dir, 'gradlew'),
           '--no-daemon',
+          '-PenableCheckerFramework=false',
           ':sdks:java:testing:dataflow-benchmark-suite:runBenchmark',
           f'-Pbenchmark.mainClass={JAVA_LOADGEN_MAIN}',
           f"-Pbenchmark.args={' '.join(lg_arg_list)}",
@@ -922,6 +965,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
   df_client = DataflowApiClient(project=infra.project, region=infra.region)
 
   env = os.environ.copy()
+  env.setdefault('NO_GCE_CHECK', 'true')
+  adc_default = os.path.expanduser('~/.config/gcloud/application_default_credentials.json')
+  if not env.get('GOOGLE_APPLICATION_CREDENTIALS') and os.path.exists(adc_default):
+    env['GOOGLE_APPLICATION_CREDENTIALS'] = adc_default
   if args.java_home:
     env['JAVA_HOME'] = args.java_home
     env['PATH'] = os.path.join(args.java_home, 'bin') + os.pathsep + env.get('PATH', '')
@@ -1026,13 +1073,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
           state_store=state_store,
       )
 
-    # Filter out already-DONE benchmarks if resuming
+    # Filter out already-DONE benchmarks if resuming.
+    # Defer FlexRS benchmarks to the final batch so Dataflow FlexRS queuing
+    # (which can wait up to 6 hours for preemptible capacity) never head-of-line
+    # blocks on-demand batch and streaming benchmarks.
     pending_specs = [
         s for s in specs
         if not (args.resume and state_store and state_store.is_completed(s.id))
     ]
+    non_flexrs = [s for s in pending_specs if s.scheduling_mode != SchedulingMode.FLEXRS]
+    flexrs_only = [s for s in pending_specs if s.scheduling_mode == SchedulingMode.FLEXRS]
     batch_sz = args.batch_size if args.batch_size > 0 else max(1, len(pending_specs))
-    batches = [pending_specs[i:i + batch_sz] for i in range(0, len(pending_specs), batch_sz)]
+    batches = [non_flexrs[i:i + batch_sz] for i in range(0, len(non_flexrs), batch_sz)]
+    if flexrs_only:
+      batches.append(flexrs_only)
 
     def _run_one_job(
         side: str,
@@ -1057,7 +1111,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             repetition=rep,
             wave_idx=wave_idx,
             scale=args.scale)
-        job_id = submit_job(cmd, cwd=artifacts.worktree_dir, env=env)
+        job_env = env.copy()
+        if spec.sdk in (SdkKind.PYTHON, SdkKind.PYTHON_XLANG_JAVA):
+          svc_overrides: Dict[str, str] = {}
+          if artifacts.xlang_gcp_expansion_jar:
+            for k in (
+                'sdks:java:io:google-cloud-platform:expansion-service:build',
+                'sdks:java:io:google-cloud-platform:expansion-service:shadowJar',
+                ':sdks:java:io:google-cloud-platform:expansion-service:build',
+                ':sdks:java:io:google-cloud-platform:expansion-service:shadowJar',
+            ):
+              svc_overrides[k] = artifacts.xlang_gcp_expansion_jar
+          if artifacts.xlang_io_expansion_jar:
+            for k in (
+                'sdks:java:io:expansion-service:build',
+                'sdks:java:io:expansion-service:shadowJar',
+                ':sdks:java:io:expansion-service:build',
+                ':sdks:java:io:expansion-service:shadowJar',
+            ):
+              svc_overrides[k] = artifacts.xlang_io_expansion_jar
+          if svc_overrides:
+            job_env['BEAM_SERVICE_OVERRIDES'] = json.dumps(svc_overrides)
+        job_id = submit_job(cmd, cwd=artifacts.worktree_dir, env=job_env)
         console_url = (
             f'https://console.cloud.google.com/dataflow/jobs/{infra.region}/{job_id}'
             f'?project={infra.project}')

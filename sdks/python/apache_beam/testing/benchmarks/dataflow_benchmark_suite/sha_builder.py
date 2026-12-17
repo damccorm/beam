@@ -184,7 +184,7 @@ def build_artifacts_for_sha(
     if needs_xlang:
       gradle_tasks.append(':sdks:java:io:google-cloud-platform:expansion-service:shadowJar')
       gradle_tasks.append(':sdks:java:io:expansion-service:shadowJar')
-    _run_cmd([gradlew, '--no-daemon'] + gradle_tasks, cwd=wt_dir, env=env)
+    _run_cmd([gradlew, '--no-daemon', '-PenableCheckerFramework=false'] + gradle_tasks, cwd=wt_dir, env=env)
 
     if needs_java_v1:
       jars = glob.glob(
@@ -196,15 +196,17 @@ def build_artifacts_for_sha(
         artifacts.java_worker_jar = jars[0]
 
     if needs_xlang:
-      exp_jars = glob.glob(
-          os.path.join(
-              wt_dir, 'sdks/java/io/google-cloud-platform/expansion-service/build/libs/*shadow*.jar'))
-      if exp_jars:
-        artifacts.xlang_gcp_expansion_jar = exp_jars[0]
-      io_exp_jars = glob.glob(
-          os.path.join(wt_dir, 'sdks/java/io/expansion-service/build/libs/*shadow*.jar'))
-      if io_exp_jars:
-        artifacts.xlang_io_expansion_jar = io_exp_jars[0]
+      def _find_jar(libs_dir: str) -> Optional[str]:
+        cands = [
+            p for p in sorted(glob.glob(os.path.join(libs_dir, '*.jar')))
+            if not p.endswith(('-sources.jar', '-javadoc.jar', '-tests.jar'))
+        ]
+        return cands[0] if cands else None
+
+      artifacts.xlang_gcp_expansion_jar = _find_jar(
+          os.path.join(wt_dir, 'sdks/java/io/google-cloud-platform/expansion-service/build/libs'))
+      artifacts.xlang_io_expansion_jar = _find_jar(
+          os.path.join(wt_dir, 'sdks/java/io/expansion-service/build/libs'))
 
     if (needs_java or needs_xlang) and not skip_container_build and not java_container_override:
       if reuse_containers and java_image and _container_image_exists(java_image):
@@ -214,6 +216,7 @@ def build_artifacts_for_sha(
             [
                 gradlew,
                 '--no-daemon',
+                '-PenableCheckerFramework=false',
                 ':sdks:java:container:java17:dockerTagPush',
                 f'-Pdocker-repository-root={docker_repo_root}',
                 f'-Pdocker-tag={img_tag}',
@@ -258,6 +261,50 @@ def build_artifacts_for_sha(
         dst_py_suite,
         ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '*.egg-info'))
 
+    py_exe = python_executable or sys.executable
+    if py_exe:
+      py_bin_dir = os.path.dirname(os.path.abspath(py_exe))
+      env['PATH'] = py_bin_dir + os.pathsep + env.get('PATH', '')
+
+    venv_dir = os.path.join(work_dir, f'venv_{short_sha}')
+    venv_python = os.path.join(venv_dir, 'bin', 'python')
+    if not os.path.exists(venv_python):
+      _run_cmd([py_exe, '-m', 'venv', venv_dir], env=env)
+    venv_env = env.copy()
+    venv_env['PATH'] = os.path.join(venv_dir, 'bin') + os.pathsep + venv_env.get('PATH', '')
+    py_sdk_dir = os.path.join(wt_dir, PYTHON_SDK_REL_PATH)
+    py_build_dir = os.path.join(py_sdk_dir, 'build')
+    fixed_tarball = os.path.join(py_build_dir, 'apache-beam.tar.gz')
+
+    # Build sdist using --no-isolation inside the per-SHA venv so build-system
+    # requirements respect the host's configured pip index cleanly.
+    if not os.path.exists(fixed_tarball):
+      _run_cmd(
+          [
+              venv_python, '-m', 'pip', 'install', '--upgrade',
+              'pip', 'setuptools', 'wheel', 'build', 'cython', 'numpy<2.5',
+              'grpcio-tools==1.62.1', 'mypy-protobuf==3.5.0', 'jinja2<4',
+              'pyyaml<7', 'yapf==0.43.0', 'distlib',
+          ],
+          env=venv_env,
+      )
+      os.makedirs(py_build_dir, exist_ok=True)
+      _run_cmd(
+          [
+              venv_python, '-m', 'build', '--sdist', '--no-isolation',
+              '--skip-dependency-check', f'--outdir={py_build_dir}',
+          ],
+          cwd=py_sdk_dir,
+          env=venv_env,
+      )
+      built_sdists = sorted(
+          glob.glob(os.path.join(py_build_dir, 'apache*beam-*.tar.gz')))
+      if not built_sdists:
+        raise RuntimeError(f'Failed to locate built Python sdist under {py_build_dir}')
+      shutil.copy2(built_sdists[-1], fixed_tarball)
+
+    artifacts.python_sdist_path = fixed_tarball
+
     if not skip_container_build and not python_container_override:
       if reuse_containers and python_image and _container_image_exists(python_image):
         LOG.info('Reusing existing Python SDK container: %s', python_image)
@@ -268,6 +315,7 @@ def build_artifacts_for_sha(
                 gradlew,
                 '--no-daemon',
                 ':sdks:python:container:py311:dockerTagPush',
+                '-x', ':sdks:python:sdist',
                 f'-Pdocker-repository-root={docker_repo_root}',
                 f'-Pdocker-tag={img_tag}',
             ],
@@ -285,6 +333,7 @@ def build_artifacts_for_sha(
                 gradlew,
                 '--no-daemon',
                 ':sdks:python:container:py311:dockerTagPush',
+                '-x', ':sdks:python:sdist',
                 f'-Pdocker-repository-root={docker_repo_root}',
                 f'-Pdocker-tag={img_tag}-arm64',
                 '-Parchitecture=arm64',
@@ -299,26 +348,15 @@ def build_artifacts_for_sha(
         )
         artifacts.python_arm64_container_image = None
 
-    py_exe = python_executable or sys.executable
-    venv_dir = os.path.join(work_dir, f'venv_{short_sha}')
-    venv_python = os.path.join(venv_dir, 'bin', 'python')
-    if not os.path.exists(venv_python):
-      _run_cmd([py_exe, '-m', 'venv', venv_dir])
-    py_sdk_dir = os.path.join(wt_dir, PYTHON_SDK_REL_PATH)
-    sdists = sorted(glob.glob(os.path.join(py_sdk_dir, 'dist', 'apache*beam-*.tar.gz')))
-    if not sdists:
-      _run_cmd([venv_python, '-m', 'pip', 'install', '--upgrade', 'pip', 'setuptools', 'wheel', 'build', 'cython', 'numpy'])
-      _run_cmd([venv_python, '-m', 'build', '--sdist', '--no-isolation'], cwd=py_sdk_dir)
-      sdists = sorted(glob.glob(os.path.join(py_sdk_dir, 'dist', 'apache*beam-*.tar.gz')))
-    if not sdists:
-      raise RuntimeError(f'Failed to locate built Python sdist under {py_sdk_dir}/dist')
-    artifacts.python_sdist_path = sdists[-1]
     check_installed = subprocess.run(
         [venv_python, '-c', 'import apache_beam.testing.benchmarks.dataflow_benchmark_suite.pipelines.batch_analytical'],
         capture_output=True,
     )
     if check_installed.returncode != 0:
-      _run_cmd([venv_python, '-m', 'pip', 'install', f'{artifacts.python_sdist_path}[gcp]'])
+      _run_cmd(
+          [venv_python, '-m', 'pip', 'install', '--no-build-isolation', f'{artifacts.python_sdist_path}[gcp]'],
+          env=env,
+      )
     artifacts.python_venv_bin = venv_python
 
   return artifacts

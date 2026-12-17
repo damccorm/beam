@@ -426,74 +426,75 @@ def main(argv=None):
   known_args, pipeline_args = parser.parse_known_args(argv)
 
   options = PipelineOptions(pipeline_args, save_main_session=True)
-  p = beam.Pipeline(options=options)
-  topo = known_args.topology.upper()
+  with common.enter_xlang_context(options):
+    p = beam.Pipeline(options=options)
+    topo = known_args.topology.upper()
 
-  if topo == 'B1':
-    inp = common.read_parquet_dicts(p, known_args.input_uri, 'B1')
-    out = apply_b1_map_only(inp)
-    common.write_parquet_dicts(out, known_args.output_uri, 'B1')
-  elif topo == 'B2':
-    inp = common.read_bq_dicts(p, known_args.bq_input_table, 'DIRECT_READ', 'B2')
-    out = apply_b2_raw_gbk(inp)
-    common.write_bq_dicts(
-        out,
-        known_args.bq_output_table,
-        method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
-        at_least_once=False,
-        name='B2/BqSwa')
-  elif topo == 'B5':
-    inp = (
-        p
-        | 'B5/ReadManifest' >> textio.ReadFromText(known_args.input_uri)
-        | 'B5/ReshuffleShards' >> beam.Reshuffle()
-        | 'B5/ReadCustomShards' >> beam.ParDo(common.CustomGcsShardReaderDoFn()))
-    out = apply_b5_exact_and_lsh_dedup(inp, known_args.minhash_size, known_args.lsh_bands)
-    _ = out | 'B5/CustomSink' >> beam.ParDo(
-        common.CustomGcsArtifactWriterDoFn(known_args.output_uri))
-  elif topo == 'B6':
-    manifest = (
-        p
-        | 'B6/ReadManifest' >> textio.ReadFromText(known_args.input_uri)
-        | 'B6/ParseManifest' >> beam.Map(json.loads))
-    res = apply_b6_compute_grid(manifest)
-    _ = res.main | 'B6/CustomArtifactSink' >> beam.ParDo(
-        common.CustomGcsArtifactWriterDoFn(known_args.output_uri))
-    common.write_jsonl_dlq(res[DLQ_TAG], known_args.dlq_uri, 'B6')
-  elif topo == 'B7':
-    store = common.read_parquet_dicts(p, known_args.input_uri, 'B7/Store')
-    web = common.read_parquet_dicts(p, known_args.secondary_input_uri, 'B7/Web')
-    cat = common.read_parquet_dicts(p, known_args.tertiary_input_uri, 'B7/Catalog')
-    cust = common.read_parquet_dicts(p, known_args.side_input_uri, 'B7/Customer')
-    item = common.read_parquet_dicts(p, known_args.side_input_item_uri, 'B7/Item')
-    out = apply_b7_deep_multi_join_dag(store, web, cat, cust, item)
-    common.write_parquet_dicts(out, known_args.output_uri, 'B7/ParquetSink')
-    if known_args.bq_output_table:
+    if topo == 'B1':
+      inp = common.read_parquet_dicts(p, known_args.input_uri, 'B1')
+      out = apply_b1_map_only(inp)
+      common.write_parquet_dicts(out, known_args.output_uri, 'B1')
+    elif topo == 'B2':
+      inp = common.read_bq_dicts(p, known_args.bq_input_table, 'DIRECT_READ', 'B2')
+      out = apply_b2_raw_gbk(inp)
       common.write_bq_dicts(
-          out, known_args.bq_output_table, method='FILE_LOADS', name='B7/BqSink')
-  elif topo == 'B8':
-    store = common.read_parquet_dicts(p, known_args.input_uri, 'B8/Store')
-    web = common.read_parquet_dicts(p, known_args.secondary_input_uri, 'B8/Web')
-    cat = common.read_parquet_dicts(p, known_args.tertiary_input_uri, 'B8/Catalog')
-    out = apply_b8_three_way_cogbk(store, web, cat)
-    common.write_parquet_dicts(out, known_args.output_uri, 'B8/ParquetSink')
-  elif topo == 'B10':
-    tables = [t.strip() for t in known_args.bq_input_tables.split(',') if t.strip()]
-    t1 = tables[0] if len(tables) > 0 else known_args.bq_input_table
-    t2 = tables[1] if len(tables) > 1 else t1
-    t3 = tables[2] if len(tables) > 2 else t1
-    s1 = common.read_bq_dicts(p, t1, 'DIRECT_READ', 'B10/Read1')
-    s2 = common.read_bq_dicts(p, t2, 'DIRECT_READ', 'B10/Read2')
-    s3 = common.read_bq_dicts(p, t3, 'DIRECT_READ', 'B10/Read3')
-    sink_a, sink_b, dlq = apply_b10_flatten_multi_sink(s1, s2, s3, known_args.dlq_rate)
-    prefix = known_args.bq_output_table_prefix or known_args.bq_output_table
-    common.write_bq_dicts(sink_a, f'{prefix}_sink_a', method='FILE_LOADS', name='B10/BqA')
-    common.write_bq_dicts(sink_b, f'{prefix}_sink_b', method='FILE_LOADS', name='B10/BqB')
-    common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B10')
-  else:
-    raise ValueError(f'Unsupported Python analytical batch topology: {topo}')
+          out,
+          known_args.bq_output_table,
+          method=bigquery.WriteToBigQuery.Method.STORAGE_WRITE_API,
+          at_least_once=False,
+          name='B2/BqSwa')
+    elif topo == 'B5':
+      inp = (
+          p
+          | 'B5/ReadManifest' >> textio.ReadFromText(known_args.input_uri)
+          | 'B5/ReshuffleShards' >> beam.Reshuffle()
+          | 'B5/ReadCustomShards' >> beam.ParDo(common.CustomGcsShardReaderDoFn()))
+      out = apply_b5_exact_and_lsh_dedup(inp, known_args.minhash_size, known_args.lsh_bands)
+      _ = out | 'B5/CustomSink' >> beam.ParDo(
+          common.CustomGcsArtifactWriterDoFn(known_args.output_uri))
+    elif topo == 'B6':
+      manifest = (
+          p
+          | 'B6/ReadManifest' >> textio.ReadFromText(known_args.input_uri)
+          | 'B6/ParseManifest' >> beam.Map(json.loads))
+      res = apply_b6_compute_grid(manifest)
+      _ = res.main | 'B6/CustomArtifactSink' >> beam.ParDo(
+          common.CustomGcsArtifactWriterDoFn(known_args.output_uri))
+      common.write_jsonl_dlq(res[DLQ_TAG], known_args.dlq_uri, 'B6')
+    elif topo == 'B7':
+      store = common.read_parquet_dicts(p, known_args.input_uri, 'B7/Store')
+      web = common.read_parquet_dicts(p, known_args.secondary_input_uri, 'B7/Web')
+      cat = common.read_parquet_dicts(p, known_args.tertiary_input_uri, 'B7/Catalog')
+      cust = common.read_parquet_dicts(p, known_args.side_input_uri, 'B7/Customer')
+      item = common.read_parquet_dicts(p, known_args.side_input_item_uri, 'B7/Item')
+      out = apply_b7_deep_multi_join_dag(store, web, cat, cust, item)
+      common.write_parquet_dicts(out, known_args.output_uri, 'B7/ParquetSink')
+      if known_args.bq_output_table:
+        common.write_bq_dicts(
+            out, known_args.bq_output_table, method='FILE_LOADS', name='B7/BqSink')
+    elif topo == 'B8':
+      store = common.read_parquet_dicts(p, known_args.input_uri, 'B8/Store')
+      web = common.read_parquet_dicts(p, known_args.secondary_input_uri, 'B8/Web')
+      cat = common.read_parquet_dicts(p, known_args.tertiary_input_uri, 'B8/Catalog')
+      out = apply_b8_three_way_cogbk(store, web, cat)
+      common.write_parquet_dicts(out, known_args.output_uri, 'B8/ParquetSink')
+    elif topo == 'B10':
+      tables = [t.strip() for t in known_args.bq_input_tables.split(',') if t.strip()]
+      t1 = tables[0] if len(tables) > 0 else known_args.bq_input_table
+      t2 = tables[1] if len(tables) > 1 else t1
+      t3 = tables[2] if len(tables) > 2 else t1
+      s1 = common.read_bq_dicts(p, t1, 'DIRECT_READ', 'B10/Read1')
+      s2 = common.read_bq_dicts(p, t2, 'DIRECT_READ', 'B10/Read2')
+      s3 = common.read_bq_dicts(p, t3, 'DIRECT_READ', 'B10/Read3')
+      sink_a, sink_b, dlq = apply_b10_flatten_multi_sink(s1, s2, s3, known_args.dlq_rate)
+      prefix = known_args.bq_output_table_prefix or known_args.bq_output_table
+      common.write_bq_dicts(sink_a, f'{prefix}_sink_a', method='FILE_LOADS', name='B10/BqA')
+      common.write_bq_dicts(sink_b, f'{prefix}_sink_b', method='FILE_LOADS', name='B10/BqB')
+      common.write_jsonl_dlq(dlq, known_args.dlq_uri, 'B10')
+    else:
+      raise ValueError(f'Unsupported Python analytical batch topology: {topo}')
 
-  result = p.run()
+    result = p.run()
   if hasattr(result, 'job_id'):
     print(f'SUBMITTED_JOB_ID={result.job_id()}')
   if not known_args.async_submit:

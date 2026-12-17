@@ -29,6 +29,7 @@ import java.util.UUID;
 import org.apache.beam.runners.dataflow.DataflowPipelineJob;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.PipelineResult;
+import org.apache.beam.sdk.coders.RowCoder;
 import org.apache.beam.sdk.io.FileSystems;
 import org.apache.beam.sdk.io.GenerateSequence;
 import org.apache.beam.sdk.io.fs.ResourceId;
@@ -127,14 +128,16 @@ public final class StreamingLoadGeneratorPipeline {
             GenerateSequence.from(0).withRate(rate, Duration.standardSeconds(1)));
 
     PCollection<Row> events =
-        ticks.apply(
-            "LoadGen/BuildShapedEvents",
-            ParDo.of(
-                new ShapedEventGeneratorDoFn(
-                    opts.getPayloadBytes(),
-                    opts.getNumKeys(),
-                    opts.getTrafficPattern(),
-                    opts.getHotKeyRatio())));
+        ticks
+            .apply(
+                "LoadGen/BuildShapedEvents",
+                ParDo.of(
+                    new ShapedEventGeneratorDoFn(
+                        opts.getPayloadBytes(),
+                        opts.getNumKeys(),
+                        opts.getTrafficPattern(),
+                        opts.getHotKeyRatio())))
+            .setCoder(RowCoder.of(BenchmarkRecord.BEAM_SCHEMA));
 
     String transport = opts.getTransport().toLowerCase();
     switch (transport) {

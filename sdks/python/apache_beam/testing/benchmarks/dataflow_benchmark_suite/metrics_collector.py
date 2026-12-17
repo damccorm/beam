@@ -335,7 +335,8 @@ class DataflowApiClient:
     """Monitors a Dataflow job until completion (or streaming soak + drain) and extracts metrics."""
     started = time.monotonic()
     streaming_deadline = started + streaming_warmup_sec + streaming_soak_sec
-    drain_requested = False
+    drain_requested_at: Optional[float] = None
+    cancel_requested = False
 
     while True:
       job = self.get_job(job_id)
@@ -347,10 +348,20 @@ class DataflowApiClient:
       if state in TERMINAL_JOB_STATES:
         break
 
-      if spec.suite == SuiteKind.STREAMING and not drain_requested and time.monotonic() >= streaming_deadline:
+      now = time.monotonic()
+      if spec.suite == SuiteKind.STREAMING and drain_requested_at is None and now >= streaming_deadline:
         LOG.info('[%s %s] Streaming warmup+soak elapsed; draining job %s.', spec.id, sha[:10], job_id)
         self.stop_streaming_job(job_id, drain=True)
-        drain_requested = True
+        drain_requested_at = now
+      elif (drain_requested_at is not None and not cancel_requested
+            and (now - drain_requested_at) >= 300):
+        # Some continuous-watch streaming sources (e.g. FileIO.match().continuously)
+        # do not complete Dataflow Drain promptly; fall back to Cancel after 5 min.
+        LOG.warning(
+            '[%s %s] Job %s still %s 300s after drain request; cancelling.',
+            spec.id, sha[:10], job_id, state)
+        self.stop_streaming_job(job_id, drain=False)
+        cancel_requested = True
 
       if elapsed > timeout_sec:
         LOG.warning('[%s %s] Timeout %.0fs reached for job %s; cancelling.',

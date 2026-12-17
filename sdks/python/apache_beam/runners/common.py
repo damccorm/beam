@@ -487,6 +487,8 @@ class DoFnInvoker(object):
     self.signature = signature
     self.user_state_context = None  # type: Optional[userstate.UserStateContext]
     self.bundle_finalizer_param = None  # type: Optional[core._BundleFinalizerParam]
+    self._setup_context_values = None
+    self._bundle_context_values = None
 
   @staticmethod
   def create_invoker(
@@ -623,8 +625,9 @@ class DoFnInvoker(object):
     """
     self.output_handler.finish_bundle_outputs(
         self.signature.finish_bundle_method.method_value())
-    for c in self._bundle_context_values.values():
-      c[0].__exit__(None, None, None)
+    if self._bundle_context_values:
+      for c in self._bundle_context_values.values():
+        c[0].__exit__(None, None, None)
     self._bundle_context_values = None
 
   def invoke_teardown(self):
@@ -633,8 +636,9 @@ class DoFnInvoker(object):
     """Invokes the DoFn.teardown() method
     """
     self.signature.teardown_lifecycle_method.method_value()
-    for c in self._setup_context_values.values():
-      c[0].__exit__(None, None, None)
+    if self._setup_context_values:
+      for c in self._setup_context_values.values():
+        c[0].__exit__(None, None, None)
     self._setup_context_values = None
 
   def invoke_user_timer(

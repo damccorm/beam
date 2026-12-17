@@ -258,9 +258,12 @@ class GcsUtilV2 {
           Math.max(
               16, (int) Math.min(256, Runtime.getRuntime().maxMemory() / (12L * 1024 * 1024))));
 
-  // Trigger async read-ahead only after 256 KiB of sequential reads so small point reads (such as
-  // 64 KiB Parquet footer reads) do not spawn speculative prefetches.
-  @VisibleForTesting static final int ASYNC_READ_AHEAD_TRIGGER_BYTES = 256 * 1024;
+  // Trigger async read-ahead only after a full 2 MiB of sequential reads so header reads (such as
+  // 64 KiB Parquet footers or 256 KiB Avro header reads before seek(startOffset)) do not spawn
+  // speculative 2 MiB prefetches that block seek()/close().
+  @VisibleForTesting
+  static final int ASYNC_READ_AHEAD_TRIGGER_BYTES = DEFAULT_READ_CHUNK_SIZE_BYTES;
+
   private static final int ASYNC_READ_AHEAD_CHUNK_BYTES = DEFAULT_READ_CHUNK_SIZE_BYTES;
   private static final int ASYNC_READ_AHEAD_PERMITS_MIB =
       ASYNC_READ_AHEAD_CHUNK_BYTES / (1024 * 1024);
@@ -1502,13 +1505,14 @@ class GcsUtilV2 {
       return filled;
     }
 
-    /** Waits for any in-flight prefetch to finish and discards its buffer/error. */
+    /** Cancels or waits for any in-flight prefetch to finish and discards its buffer/error. */
     private void discardNextFuture() throws InterruptedIOException {
       Future<ByteBuffer> f = nextFuture;
       if (f == null) {
         return;
       }
       int permits = nextFuturePermits;
+      f.cancel(false);
       try {
         f.get();
       } catch (InterruptedException e) {
@@ -1743,6 +1747,7 @@ class GcsUtilV2 {
           int permits = nextFuturePermits;
           nextFuture = null;
           nextFuturePermits = 0;
+          f.cancel(false);
           try {
             f.get();
           } catch (InterruptedException e) {

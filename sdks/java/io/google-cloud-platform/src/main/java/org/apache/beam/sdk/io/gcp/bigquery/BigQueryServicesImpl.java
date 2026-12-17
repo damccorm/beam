@@ -207,7 +207,9 @@ public class BigQueryServicesImpl implements BigQueryServices {
   // batch workers do not sit idle for 30-90s after an extract/load/copy job completes. Transient
   // RPC errors still back off up to MAX_JOB_STATUS_POLL_ERROR_BACKOFF.
   @VisibleForTesting
-  static final Duration MAX_JOB_STATUS_POLL_BACKOFF = Duration.standardSeconds(5);
+  // Cap healthy job-status polling backoff at 2s (vs 60s for errors) so short batch load/extract
+  // jobs do not leave workers idle for up to 5-7.5s after BigQuery finishes.
+  static final Duration MAX_JOB_STATUS_POLL_BACKOFF = Duration.standardSeconds(2);
 
   private static final Duration MAX_JOB_STATUS_POLL_ERROR_BACKOFF = Duration.standardMinutes(1);
 

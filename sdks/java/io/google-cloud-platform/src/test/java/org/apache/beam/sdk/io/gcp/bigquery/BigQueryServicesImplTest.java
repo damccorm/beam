@@ -598,7 +598,7 @@ public class BigQueryServicesImplTest {
     assertEquals(java.util.Arrays.asList(5_000L, 10_000L, 5_000L, 10_000L), sleeps);
     assertEquals(2, errorResets[0]);
     assertEquals(
-        org.joda.time.Duration.standardSeconds(5),
+        org.joda.time.Duration.standardSeconds(2),
         BigQueryServicesImpl.MAX_JOB_STATUS_POLL_BACKOFF);
     verifyAllResponsesAreRead();
   }

@@ -1614,22 +1614,38 @@ public class GcsUtilV2Test {
     }
     assertEquals(initialPermits, GcsUtilV2.ASYNC_READ_MEMORY_MIB_PERMITS.availablePermits());
 
+    // 1b. A 256 KiB header read followed by seek (AvroSource split pattern) must NOT trigger
+    // speculative read-ahead.
+    cursor[0] = 0;
+    seekCount[0] = 0;
+    bgReads.set(0);
+    try (GcsUtilV2.GcsSeekableByteChannel ch =
+        new GcsUtilV2.GcsSeekableByteChannel(reader, totalSize)) {
+      ByteBuffer header = ByteBuffer.allocate(256 * 1024);
+      assertEquals(header.capacity(), ch.read(header));
+      ch.position(3 * 1024 * 1024);
+      assertEquals(0, bgReads.get());
+      assertEquals(1, seekCount[0]);
+    }
+    assertEquals(initialPermits, GcsUtilV2.ASYNC_READ_MEMORY_MIB_PERMITS.availablePermits());
+
     // 2. Small forward seek landing inside prefetched buffer, plus backward seek, plus large read.
     cursor[0] = 0;
     seekCount[0] = 0;
+    final int triggerBytes = GcsUtilV2.ASYNC_READ_AHEAD_TRIGGER_BYTES;
     try (GcsUtilV2.GcsSeekableByteChannel ch =
         new GcsUtilV2.GcsSeekableByteChannel(reader, totalSize)) {
-      // Trigger read-ahead (256 KiB read -> kicks off 2 MiB prefetch starting at 256 KiB).
-      ByteBuffer first = ByteBuffer.allocate(GcsUtilV2.ASYNC_READ_AHEAD_TRIGGER_BYTES);
+      // Trigger read-ahead (2 MiB read -> kicks off 2 MiB prefetch starting at 2 MiB).
+      ByteBuffer first = ByteBuffer.allocate(triggerBytes);
       assertEquals(first.capacity(), ch.read(first));
       // Read 16 bytes from the prefetched buffer (promotes it to curBuf, starts next prefetch).
       ByteBuffer tiny = ByteBuffer.allocate(16);
       assertEquals(16, ch.read(tiny));
       org.junit.Assert.assertArrayEquals(
-          java.util.Arrays.copyOfRange(data, 256 * 1024, 256 * 1024 + 16), tiny.array());
+          java.util.Arrays.copyOfRange(data, triggerBytes, triggerBytes + 16), tiny.array());
 
       // Seek forward inside curBuf (no reader.seek).
-      long inBufPos = 256 * 1024 + 500 * 1024;
+      long inBufPos = triggerBytes + 500 * 1024;
       ch.position(inBufPos);
       assertEquals(0, seekCount[0]);
       tiny.clear();
@@ -1638,7 +1654,7 @@ public class GcsUtilV2Test {
           java.util.Arrays.copyOfRange(data, (int) inBufPos, (int) inBufPos + 16), tiny.array());
 
       // Seek forward into nextFuture (no reader.seek).
-      long inNextPos = 256 * 1024 + 2 * 1024 * 1024 + 100 * 1024;
+      long inNextPos = triggerBytes + 2 * 1024 * 1024 + 100 * 1024;
       ch.position(inNextPos);
       assertEquals(0, seekCount[0]);
       tiny.clear();

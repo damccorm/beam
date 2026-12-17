@@ -729,5 +729,56 @@ class PerWindowInvokerSplitTest(unittest.TestCase):
     self.assertEqual(stop_index, 2)
 
 
+class FinishBundleWithoutStartBundleTest(unittest.TestCase):
+  def test_finish_bundle_without_start_bundle_override(self):
+    import apache_beam as beam
+    from apache_beam.runners import common
+    from apache_beam.testing.test_pipeline import TestPipeline
+    from apache_beam.testing.util import assert_that
+    from apache_beam.testing.util import equal_to
+
+    class FinishOnlyDoFn(beam.DoFn):
+      def __init__(self):
+        self._buf = []
+
+      def process(self, element):
+        self._buf.append(element)
+
+      def finish_bundle(self):
+        if self._buf:
+          yield WindowedValue(
+              tuple(self._buf), 0, (beam.window.GlobalWindow(), ))
+          self._buf = []
+
+    class _RecordingReceiver(common.Receiver):
+      def __init__(self):
+        self.received = []
+
+      def receive(self, windowed_value):
+        self.received.append(windowed_value.value)
+
+    fn = FinishOnlyDoFn()
+    receiver = _RecordingReceiver()
+    windowing = beam.transforms.core.Windowing(beam.window.GlobalWindows())
+    runner = common.DoFnRunner(fn, [], {}, [], windowing, {None: receiver})
+    self.assertFalse(runner.has_start_bundle)
+    self.assertTrue(runner.has_finish_bundle)
+    # Process elements and invoke finish() directly when start() was skipped;
+    # must not raise AttributeError on _bundle_context_values.
+    runner.process(WindowedValue(10, 0, (beam.window.GlobalWindow(), )))
+    runner.finish()
+    self.assertEqual(receiver.received, [(10, )])
+
+    # Also verify end-to-end with BatchElements (which overrides finish_bundle
+    # without start_bundle).
+    with TestPipeline() as p:
+      res = (
+          p
+          | beam.Create([1, 2, 3, 4])
+          | beam.BatchElements(min_batch_size=2, max_batch_size=2)
+          | beam.FlatMap(lambda batch: batch))
+      assert_that(res, equal_to([1, 2, 3, 4]))
+
+
 if __name__ == '__main__':
   unittest.main()
